@@ -34,6 +34,7 @@ from agents import (
     RunContextWrapper,
     Runner,
     RunResult,
+    UserError,
     input_guardrail,
     output_guardrail,
 )
@@ -1600,3 +1601,71 @@ async def test_agents_as_tools_failure_error_function_none_reraises_cancelled_er
 
     with pytest.raises(asyncio.CancelledError):
         await Runner.run(orchestrator, "Hi")
+
+
+@pytest.mark.asyncio
+async def test_customer_service_auto_input_reaches_airline_faq(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from examples.customer_service import main as demo
+
+    def lookup(call: ModelCall) -> ModelStep:
+        question = call.input[0]["content"]
+        return ModelStep(
+            output=[get_function_tool_call("faq_lookup_tool", json.dumps({"question": question}))]
+        )
+
+    model = ScriptedModel(
+        [
+            [get_handoff_tool_call(demo.faq_agent, args="{}")],
+            ModelStep.respond(lookup),
+            [get_text_message("Here is the baggage policy.")],
+        ]
+    )
+    monkeypatch.setenv("EXAMPLES_INTERACTIVE_MODE", "auto")
+    monkeypatch.setattr(demo.triage_agent, "model", model)
+    monkeypatch.setattr(demo.faq_agent, "model", model)
+
+    await demo.main()
+
+    output = capsys.readouterr().out
+    assert "Handed off from Triage Agent to FAQ Agent" in output
+    assert "FAQ Agent: Tool call output: You are allowed to bring one bag" in output
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="The healthcare demo uses UnixLocalSandbox.")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("specialist", ["benefits_review", "sandbox_policy_packet"])
+async def test_healthcare_required_specialist_failure_stops_workflow(
+    specialist: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from agents.sandbox import SandboxAgent
+    from agents.testing import scripted_sandbox_session
+    from examples.sandbox.healthcare_support import support_agents, workflow
+
+    context = workflow.build_context(store=workflow.HealthcareSupportDataStore.load())
+    client = AsyncMock()
+    client.create.return_value = scripted_sandbox_session()
+    monkeypatch.setattr(workflow, "UnixLocalSandboxClient", lambda: client)
+    monkeypatch.setattr(workflow, "CACHE_ROOT", tmp_path)
+    monkeypatch.setattr(workflow, "SESSION_DB_PATH", tmp_path / "sessions.db")
+
+    failure = RuntimeError("Specialist unavailable")
+    monkeypatch.setattr(support_agents.benefits_agent, "model", ScriptedModel([failure]))
+    policy = SandboxAgent(name="Policy", model=ScriptedModel([failure]), capabilities=[])
+    monkeypatch.setattr(workflow, "build_policy_sandbox_agent", lambda **kwargs: policy)
+    parent = ScriptedModel([[get_function_tool_call(specialist, '{"input":"Review this case"}')]])
+    build = workflow.build_orchestrator
+
+    def orchestrator(**kwargs: Any) -> Agent[Any]:
+        return build(**kwargs).clone(model=parent)
+
+    monkeypatch.setattr(workflow, "build_orchestrator", orchestrator)
+    with pytest.raises(UserError, match=specialist) as exc_info:
+        await workflow.run_healthcare_support_workflow(
+            context=context, scenario_id=context.scenario.scenario_id
+        )
+
+    assert exc_info.value.__cause__ is failure
+    assert len(parent.calls) == 1
+    client.delete.assert_awaited_once_with(client.create.return_value)

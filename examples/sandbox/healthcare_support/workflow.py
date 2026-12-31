@@ -442,6 +442,7 @@ async def run_healthcare_support_workflow(
     )
     sandbox_policy_tool = policy_agent.as_tool(
         tool_name="sandbox_policy_packet",
+        failure_error_function=None,
         tool_description="Inspect policy files in a sandbox and generate support artifacts.",
         custom_output_extractor=_structured_tool_output_extractor,
         run_config=RunConfig(

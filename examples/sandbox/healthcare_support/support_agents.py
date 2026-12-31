@@ -155,6 +155,7 @@ def build_orchestrator(*, sandbox_policy_tool: Tool) -> Agent[HealthcareSupportC
         tools=[
             benefits_agent.as_tool(
                 tool_name="benefits_review",
+                failure_error_function=None,
                 tool_description="Review patient eligibility, benefits, and referral status.",
             ),
             sandbox_policy_tool,
