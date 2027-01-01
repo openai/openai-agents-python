@@ -9,7 +9,7 @@ import tarfile
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NoReturn
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -398,10 +398,13 @@ async def test_v2_renamed_error_aliases_do_not_mask_transport_failure(
     cloud: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     class Root:
-        def __getattr__(self, name: str) -> Any:
-            if name in {"DaytonaAuthorizationError", "DaytonaValidationError"}:
-                raise ImportError(name)
-            raise AttributeError(name)
+        @property
+        def DaytonaAuthorizationError(self) -> NoReturn:
+            raise ImportError("DaytonaAuthorizationError")
+
+        @property
+        def DaytonaValidationError(self) -> NoReturn:
+            raise ImportError("DaytonaValidationError")
 
     session = await DaytonaV2SandboxClient().create()
     monkeypatch.setitem(sys.modules, "daytona", Root())

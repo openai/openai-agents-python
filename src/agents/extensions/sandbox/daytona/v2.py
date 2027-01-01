@@ -181,8 +181,8 @@ class DaytonaV2SandboxSession(_DaytonaSession):
             if url.scheme == "https" and url.hostname:
                 return ExposedPortEndpoint(host=url.hostname, port=url.port or 443, tls=True)
         except Exception:
+            # Raise below to keep signed URLs and provider details out of __context__.
             pass
-        # The hostname itself contains a credential. Do not retain the URL or exception.
         raise ExposedPortUnavailableError(
             port=port, exposed_ports=self.state.exposed_ports, reason="backend_unavailable"
         )
