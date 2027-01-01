@@ -1,9 +1,11 @@
 import re
 from collections.abc import Callable
 
-# ASCII sentence endings require whitespace. CJK and danda endings may touch the next sentence.
+# Require whitespace after the first group to avoid splitting unspaced Urdu abbreviations.
+# CJK and danda endings may touch the next sentence.
 _SENTENCE_BOUNDARY = re.compile(
-    r"""(?P<ending>[.!?]["'”’)\]]*(?=\s)|[。！？।॥][。！？।॥」』”’"']*)(?P<space>\s*)"""
+    r"""(?P<ending>[.!?\u061F\u06D4\u0589]["'\u201D\u2019»)\]]*(?=\s)"""
+    r"""|[。！？।॥][。！？।॥」』\u201D\u2019"']*)(?P<space>\s*)"""
 )
 
 
