@@ -150,37 +150,19 @@ def split_string(s: str, beginning_bytes: int, end_bytes: int) -> tuple[int, str
 
     source_bytes = s.encode("utf-8")
     length = len(source_bytes)
-    tail_start_target = max(0, length - end_bytes)
-    prefix_end = 0
-    suffix_start = length
-    removed_chars = 0
-    suffix_started = False
 
-    byte_idx = 0
-    for ch in s:
-        ch_len = len(ch.encode("utf-8"))
-        char_end = byte_idx + ch_len
-        if char_end <= beginning_bytes:
-            prefix_end = char_end
-            byte_idx = char_end
-            continue
+    # Move cuts past UTF-8 continuation bytes toward the retained ends.
+    prefix_end = min(length, max(0, beginning_bytes))
+    while prefix_end < length and 0x80 <= source_bytes[prefix_end] <= 0xBF:
+        prefix_end -= 1
 
-        if byte_idx >= tail_start_target:
-            if not suffix_started:
-                suffix_start = byte_idx
-                suffix_started = True
-            byte_idx = char_end
-            continue
-
-        removed_chars += 1
-        byte_idx = char_end
-
-    if suffix_start < prefix_end:
-        suffix_start = prefix_end
+    suffix_start = max(prefix_end, length - max(0, end_bytes))
+    while suffix_start < length and 0x80 <= source_bytes[suffix_start] <= 0xBF:
+        suffix_start += 1
 
     before = source_bytes[:prefix_end].decode("utf-8", errors="strict")
     after = source_bytes[suffix_start:].decode("utf-8", errors="strict")
-    return removed_chars, before, after
+    return len(s) - len(before) - len(after), before, after
 
 
 def format_truncation_marker(policy: TruncationPolicy, removed_count: int) -> str:

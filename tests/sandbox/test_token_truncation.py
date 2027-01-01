@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from agents.sandbox.util.token_truncation import (
     TruncationPolicy,
     approx_bytes_for_tokens,
@@ -73,6 +75,27 @@ def test_formatted_truncate_text_with_token_count_keeps_metadata_within_budget()
     assert original_token_count == approx_token_count(content)
 
 
+@pytest.mark.parametrize(
+    ("content", "expected", "original_tokens"),
+    [
+        ("é" * 80, "Total output lines: 1\n\néééé…36 tokens truncated…éééé", 40),
+        (
+            "あ" * 41 + "\n" + "😀" * 30,
+            "Total output lines: 2\n\nああ…58 tokens truncated…😀😀",
+            61,
+        ),
+    ],
+)
+def test_formatted_truncation_counts_actual_retained_utf8_bytes(
+    content: str, expected: str, original_tokens: int
+) -> None:
+    result, count = formatted_truncate_text_with_token_count(content, 16)
+
+    assert result == expected
+    assert count == original_tokens
+    assert len(result.encode("utf-8")) <= 64
+
+
 def test_truncate_text_dispatches_byte_and_token_modes() -> None:
     assert truncate_text("abcdef", TruncationPolicy.bytes(4)).startswith("a")
     token_result = truncate_text("abcdefghijklmnopqrstuvwxyz" * 2, TruncationPolicy.tokens(8))
@@ -113,6 +136,18 @@ def test_split_string_preserves_utf8_boundaries() -> None:
     assert prefix == "a"
     assert suffix == "いc"
     assert removed_chars == 2
+
+
+def test_split_string_handles_partial_characters_and_overlapping_budgets() -> None:
+    text = "aéあ😀z"
+    assert split_string(text, 2, 4) == (3, "a", "z")
+    assert split_string(text, 3, 5) == (1, "aé", "😀z")
+    assert split_string(text, 6, 10) == (0, "aéあ", "😀z")
+    assert split_string(text, 0, 0) == (5, "", "")
+
+
+def test_truncate_text_counts_omitted_characters_in_byte_mode() -> None:
+    assert truncate_text("a😀あéz", TruncationPolicy.bytes(5)) == "a…2 chars truncated…éz"
 
 
 def test_split_string_handles_empty_content() -> None:
