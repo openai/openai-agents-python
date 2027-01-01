@@ -351,7 +351,7 @@ def _validate_initial_session(
     settings = (
         None
         if has_hooks or agent.hooks is not None
-        else agent.model_settings.resolve(run_config.model_settings)
+        else agent.model_settings._resolve_for_run(run_config.model_settings)
     )
     _persistent_reasoning.validate_conversations(settings, has_history=history)
     return _persistent_reasoning.validate_conversations
@@ -1245,7 +1245,7 @@ class AgentRunner:
                 )
                 sandbox_runtime.assert_agent_supported(current_agent)
                 should_run_agent_start_hooks = True
-                store_setting = current_agent.model_settings.resolve(
+                store_setting = current_agent.model_settings._resolve_for_run(
                     run_config.model_settings
                 ).store
 
@@ -1417,7 +1417,7 @@ class AgentRunner:
                         if starting_input is not None and not isinstance(starting_input, RunState)
                         else ""
                     )
-                    store_setting = current_agent.model_settings.resolve(
+                    store_setting = current_agent.model_settings._resolve_for_run(
                         run_config.model_settings
                     ).store
                     await save_initial_input()

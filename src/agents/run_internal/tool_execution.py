@@ -2253,7 +2253,9 @@ class _FunctionToolBatchExecutor:
                 # Reject known deadlines before hooks run or the approved call is spent.
                 config = resolve(self.config)
                 settings = func_tool._agent_instance.model_settings
-                validate_agent_tool(settings.resolve(config.model_settings if config else None))
+                validate_agent_tool(
+                    settings._resolve_for_run(config.model_settings if config else None)
+                )
             validate_tool_settings(
                 self.public_agent, self.config, self.bindings.model_settings_overrides
             )

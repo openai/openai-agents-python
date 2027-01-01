@@ -463,8 +463,11 @@ def _hook_identity_signature(hooks: Any) -> Any:
 def _model_settings_source(agent: Agent[Any]) -> tuple[bool, tuple[str, ...]]:
     """Track model selection separately from fields the caller left implicit."""
     implicit = agent._implicit_request_fields()
-    builtin = agent.model_settings.__dict__.get("_agent_builtin_model_defaults") is True
-    return builtin and bool(implicit), tuple(sorted(implicit))
+    settings = agent.model_settings
+    if not implicit:
+        return settings._builtin_reasoning_source() is not None, ()
+    builtin = "_agent_builtin_model_defaults" in settings.__dict__
+    return builtin, tuple(sorted(implicit))
 
 
 def _identity_model_settings(agent: Agent[Any]) -> ModelSettings:
@@ -473,10 +476,10 @@ def _identity_model_settings(agent: Agent[Any]) -> ModelSettings:
     if not builtin:
         return settings
 
-    # Keep the v0.30.0 sort order for implicit defaults without changing inference.
+    # Keep the v0.30.0 sort order for SDK defaults without changing inference.
     # Reconstructing ModelSettings would coerce unrelated in-place edits such as 0 to 0.0.
     identity_settings = copy.copy(settings)
-    if "reasoning" in implicit:
+    if not implicit or "reasoning" in implicit:
         identity_settings.reasoning = Reasoning(effort="none")
     if "verbosity" in implicit:
         identity_settings.verbosity = "low"
@@ -561,17 +564,20 @@ def _iter_agents_with_duplicate_names(initial_agent: Agent[Any]) -> Iterator[Age
     return (agent for agent in agents if counts[agent.name] > 1)
 
 
-def _ambiguous_agent_groups(initial_agent: Agent[Any]) -> Iterator[list[Agent[Any]]]:
-    """Group owners whose released ordering depended on traversal order."""
+def _agent_identity_groups(
+    initial_agent: Agent[Any],
+) -> dict[tuple[str, int, str], list[Agent[Any]]]:
+    """Group namesakes by the priority and signature used for released ordinals."""
     groups: dict[tuple[str, int, str], list[Agent[Any]]] = {}
     for agent in _iter_agents_with_duplicate_names(initial_agent):
         priority, signature = _agent_identity_group_key(agent, root_agent=initial_agent)
         groups.setdefault((agent.name, priority, signature), []).append(agent)
-    return (group for group in groups.values() if len(group) > 1)
+    return groups
 
 
 def _get_ambiguous_agent_ids(initial_agent: Agent[Any]) -> set[int]:
-    return {id(agent) for group in _ambiguous_agent_groups(initial_agent) for agent in group}
+    groups = _agent_identity_groups(initial_agent)
+    return {id(agent) for group in groups.values() if len(group) > 1 for agent in group}
 
 
 def _has_legacy_hook_identity_ambiguity(initial_agent: Agent[Any]) -> bool:
@@ -619,9 +625,50 @@ def _unresolved_skill_owner(
     )
 
 
+def _has_ambiguous_reasoning_override(
+    groups: dict[tuple[str, int, str], list[Agent[Any]]],
+) -> bool:
+    # A helper override replaced the base Reasoning in v0.30.0 but can retain it today.
+    # Nested edits are indistinguishable from retained values, even for the same application.
+    uncertain = {
+        key: source
+        for key, group in groups.items()
+        for agent in group
+        if (source := agent.model_settings._builtin_reasoning_source()) is not None
+        and source.uncertain
+    }
+    if not uncertain:
+        return False
+
+    # Only another reasoning object with the same preceding sort fields can change the ordinal.
+    seen: dict[tuple[str, int, str], object | None] = {}
+    for group_key, group in groups.items():
+        name, priority, text = group_key
+        signature = json.loads(text)
+        settings = signature["model_settings"]
+        fields = settings["value"]
+        if fields["reasoning"] is None:
+            continue
+        settings["value"] = {k: v for k, v in fields.items() if k < "reasoning"}
+        prefix = _stable_identity_text(
+            {k: v for k, v in signature.items() if k <= "model_settings"}
+        )
+        key = (name, priority, prefix)
+        shared = uncertain.get(group_key)
+        if shared is not None and len(group) > 1:
+            return True
+        # Aliases had the same value even after a nested edit, so later fields still order them.
+        if seen.setdefault(key, shared) is not shared:
+            return True
+    return False
+
+
 def _has_ambiguous_agent_owners(initial_agent: Agent[Any]) -> bool:
     """Whether a checkpoint would rely on an ambiguous owner."""
-    for group in _ambiguous_agent_groups(initial_agent):
+    groups = _agent_identity_groups(initial_agent)
+    for group in groups.values():
+        if len(group) == 1:
+            continue
         # Released ordinals record neither the source of a default nor the original order.
         # The live graph can break ties by source, but using that order for old data is unsafe.
         source = _model_settings_source(group[0])
@@ -632,7 +679,7 @@ def _has_ambiguous_agent_owners(initial_agent: Agent[Any]) -> bool:
             for agent in group
         ):
             return True
-    return False
+    return _has_ambiguous_reasoning_override(groups)
 
 
 def _build_agent_identity_map(
@@ -656,6 +703,10 @@ def _build_agent_identity_map(
                 key=lambda candidate: (
                     _agent_identity_group_key(candidate, root_agent=initial_agent),
                     _model_settings_source(candidate),
+                    # The released projection can hide distinct live efforts on helper overlays.
+                    _stable_identity_text(candidate.model_settings.reasoning)
+                    if candidate.model_settings._builtin_reasoning_source() is not None
+                    else "",
                 )
             )
 
