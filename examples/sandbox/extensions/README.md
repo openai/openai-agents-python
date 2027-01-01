@@ -219,7 +219,7 @@ The Vercel example stays on the non-PTY path on purpose. It covers command execu
 
 For CPU sandboxes on new Daytona accounts, install the base Agents SDK and `daytona>=2.20,<3` in a separate environment. The `daytona` extra pins the incompatible 0.x package. Set `DAYTONA_API_KEY` and `OPENAI_API_KEY` in the environment.
 
-Use the following configuration with a sandbox agent. Set a wall-clock lifetime for workloads that need longer than the platform default of five minutes. The idle timeout is separate.
+Use one client per event loop. Set `timeout_seconds` long enough for the run and workspace persistence. The inherited wall-clock lifetime can be as short as five minutes. Expiry can interrupt the run before the workspace is saved. The idle timeout (`auto_stop_interval`, in minutes) does not extend this lifetime.
 
 ```python
 from agents import RunConfig, Runner
@@ -236,7 +236,11 @@ async def run_on_daytona(agent: SandboxAgent, question: str):
 
 The client uses the platform default Linux image unless you supply a registry reference in `image` or a registered image name in `sandbox_snapshot_name`. By default the runner deletes the sandbox on exit. Set `pause_on_exit=True` to retain its disk across stop and start. Retained resources can incur charges. Use the original client for custom API URLs, existing v0 sessions and `DaytonaCloudBucketMountStrategy`.
 
-Daytona v2 buffers up to 1 MiB of unread output per shell process, including output received while a tool call waits. If the next chunk would exceed that limit, the SDK stops reading, attempts to delete the process, and raises a non-retryable `ExecTransportError` on the current or next call. `max_output_tokens` only limits the text returned to the model. Redirect verbose output to a file and read it in smaller portions.
+Serialize runs that resume the same saved session. Each returned session owns the sandbox and can stop or delete it. Concurrent starts can raise a Daytona conflict. To manage the lifecycle yourself, pass a live session through `SandboxRunConfig(session=...)`.
+
+Daytona v2 buffers up to 1 MiB of unread output per shell process, including output received while a tool call waits. If the next chunk would exceed that limit, the SDK stops reading and attempts to delete the process. Direct PTY calls raise a non-retryable `ExecTransportError`. The `exec_command` and `write_stdin` tools report the limit to the model without automatically repeating the command. `max_output_tokens` only limits the text returned to the model.
+
+For large results, redirect output to a file and read it in smaller portions. Daytona's process log can discard the oldest output, so even a successful `session.exec()` can return only the tail.
 
 ### Daytona v0 setup
 

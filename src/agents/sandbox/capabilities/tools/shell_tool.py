@@ -63,6 +63,18 @@ def _prepend_notice(output: str, notice: str) -> str:
     return notice if output == "" else f"{notice}\n{output}"
 
 
+def _output_limit_response(start: float) -> str:
+    return _format_response(
+        output=(
+            "The command exceeded the output limit. It may have had side effects. "
+            "Check its effects before retrying. Redirect large output to a file and "
+            "read it in smaller portions."
+        ),
+        wall_time_seconds=time.perf_counter() - start,
+        exit_code=None,
+    )
+
+
 def _normalize_output(stdout: bytes, stderr: bytes) -> str:
     decoded_stdout = stdout.decode("utf-8", errors="replace")
     decoded_stderr = stderr.decode("utf-8", errors="replace")
@@ -245,6 +257,8 @@ class ExecCommandTool(FunctionTool):
                     process_id = update.process_id
                     original_token_count = update.original_token_count
                 except ExecTransportError as exc:
+                    if exc.context.get("reason") == "output_limit_exceeded":
+                        return _output_limit_response(start)
                     if args.tty or not _supports_transport_fallback(exc):
                         raise
                     # The owner can select a stop while PTY startup is suspended.
@@ -338,6 +352,10 @@ class WriteStdinTool(FunctionTool):
                 yield_time_s=yield_time_s,
                 max_output_tokens=args.max_output_tokens,
             )
+        except ExecTransportError as exc:
+            if exc.context.get("reason") != "output_limit_exceeded":
+                raise
+            return _output_limit_response(start)
         except PtySessionNotFoundError as exc:
             return _format_response(
                 output=f"write_stdin failed: {exc}",

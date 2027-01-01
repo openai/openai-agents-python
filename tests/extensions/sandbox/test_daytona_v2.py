@@ -27,7 +27,13 @@ from agents.extensions.sandbox.daytona import (
     v2,
 )
 from agents.sandbox import Manifest, SandboxAgent, SandboxRunConfig
-from agents.sandbox.capabilities.tools import ExecCommandArgs, ExecCommandTool
+from agents.sandbox.capabilities import Shell
+from agents.sandbox.capabilities.tools import (
+    ExecCommandArgs,
+    ExecCommandTool,
+    WriteStdinArgs,
+    WriteStdinTool,
+)
 from agents.sandbox.entries import LocalFile
 from agents.sandbox.errors import (
     ExecTimeoutError,
@@ -40,7 +46,7 @@ from agents.sandbox.errors import (
 from agents.sandbox.session import CallbackSink, Instrumentation, SandboxSessionState
 from agents.sandbox.snapshot import LocalSnapshot, NoopSnapshot
 from agents.sandbox.util.retry import iter_exception_chain
-from agents.testing import ScriptedModel
+from agents.testing import ScriptedModel, function_call
 from tests.test_responses import get_final_output_message
 
 pytestmark = pytest.mark.asyncio
@@ -51,6 +57,14 @@ class _CreateTimeout(Exception):
 
 
 class _CreateDisconnect(Exception):
+    pass
+
+
+class _RequestTimeout(Exception):
+    pass
+
+
+class _Conflict(Exception):
     pass
 
 
@@ -106,6 +120,8 @@ def cloud(monkeypatch: pytest.MonkeyPatch) -> Any:
         "daytona.v2",
         SimpleNamespace(
             QueueTimeoutError=TimeoutError,
+            RequestTimeoutError=_RequestTimeout,
+            ConflictError=_Conflict,
             SandboxTerminalStateError=_TerminalError,
             SandboxCreateConnectionError=_CreateDisconnect,
             SandboxCreateRequestTimeoutError=_CreateTimeout,
@@ -240,20 +256,113 @@ async def test_recreate_only_after_missing_lookup(cloud: Any) -> None:
     api.images.pull.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("transition", "settled"),
+    [("stopping", "stopped"), ("pausing", "paused"), ("pausing", "started")],
+)
+async def test_resume_waits_for_transition_before_deciding_to_wake(
+    cloud: Any, transition: str, settled: str
+) -> None:
+    client = DaytonaV2SandboxClient()
+    original = await client.create(options=DaytonaV2SandboxClientOptions(pause_on_exit=True))
+    assert cloud.v2.create.await_args.kwargs["lifecycle_policy"] == {"on_timeout": "stop"}
+    backend = cloud.v2.get.return_value
+    backend.state = transition
+    backend.pause = AsyncMock()
+
+    async def settle(*, until: tuple[str, ...], timeout: int) -> None:
+        assert settled in until
+        backend.state = settled
+
+    backend.wait.side_effect = settle
+    resumed = await client.resume(original.state)
+    assert resumed.state.sandbox_id == original.state.sandbox_id
+    backend.wait.assert_awaited_once()
+    assert backend.start.await_count == int(settled == "stopped")
+    assert backend.resume.await_count == int(settled == "paused")
+    backend.stop.assert_not_awaited()
+    backend.pause.assert_not_awaited()
+    backend.delete.assert_not_awaited()
+    cloud.v2.create.assert_awaited_once()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_resume_abandons_accepted_start_on_wait_timeout(cloud: Any, cancel: bool) -> None:
+    client = DaytonaV2SandboxClient()
+    original = await client.create(options=DaytonaV2SandboxClientOptions(pause_on_exit=True))
+    backend = cloud.v2.get.return_value
+    backend.state = "stopped"
+    accepted = asyncio.Event()
+    timeout = asyncio.Event()
+
+    async def start(**kwargs: Any) -> None:
+        backend.start_pending = True
+        accepted.set()
+        await timeout.wait()
+        raise _RequestTimeout()
+
+    backend.start.side_effect = start
+    if cancel:
+        backend.stop.side_effect = TimeoutError()
+    pending = asyncio.create_task(client.resume(original.state))
+    await accepted.wait()
+    if cancel:
+        pending.cancel()
+    timeout.set()
+    with pytest.raises(asyncio.CancelledError if cancel else _RequestTimeout):
+        await pending
+    backend.stop.assert_awaited_once_with(timeout=original.state.timeouts.cleanup_s)
+    backend.delete.assert_not_awaited()
+    cloud.v2.create.assert_awaited_once()
+
+
+async def test_conflicting_resume_does_not_release_the_winning_start(cloud: Any) -> None:
+    client = DaytonaV2SandboxClient()
+    original = await client.create(options=DaytonaV2SandboxClientOptions(pause_on_exit=True))
+    backend = cloud.v2.get.return_value
+    backend.state = "stopped"
+    accepted = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def start(**kwargs: Any) -> None:
+        if accepted.is_set():
+            raise _Conflict()
+        accepted.set()
+        await finish.wait()
+        backend.state = "started"
+
+    backend.start.side_effect = start
+    winner = asyncio.create_task(client.resume(original.state))
+    await accepted.wait()
+    try:
+        with pytest.raises(_Conflict):
+            await DaytonaV2SandboxClient().resume(original.state)
+    finally:
+        finish.set()
+        session = await winner
+    assert session.state.sandbox_id == original.state.sandbox_id
+    backend.stop.assert_not_awaited()
+    backend.delete.assert_not_awaited()
+    cloud.v2.create.assert_awaited_once()
+    await client.delete(session)
+    backend.stop.assert_awaited_once()
+
+
 async def test_start_timeout_does_not_replace_or_resubmit_pending_start(cloud: Any) -> None:
     client = DaytonaV2SandboxClient()
     session = await client.create(options=DaytonaV2SandboxClientOptions(pause_on_exit=True))
     backend = cloud.v2.get.return_value
     backend.state = "stopped"
-    backend.start.side_effect = TimeoutError()
-    with pytest.raises(TimeoutError):
+    backend.start.side_effect = _RequestTimeout()
+    with pytest.raises(_RequestTimeout):
         await client.resume(session.state)
     backend.start_pending = True
-    backend.wait.side_effect = TimeoutError()
-    with pytest.raises(TimeoutError):
+    backend.wait.side_effect = _RequestTimeout()
+    with pytest.raises(_RequestTimeout):
         await client.resume(session.state)
     backend.start.assert_awaited_once()
     backend.wait.assert_awaited_once_with(timeout=60)
+    backend.stop.assert_not_awaited()
     cloud.v2.create.assert_awaited_once()
     backend.delete.assert_not_awaited()
 
@@ -448,7 +557,7 @@ async def test_process_log_overflow_stops_reading_before_wait_or_retry(
     process = SimpleNamespace(stream_logs=logs, wait=AsyncMock(), delete=AsyncMock())
     backend.process.start.return_value = process
     with pytest.raises(ExecTransportError, match="output limit") as exc:
-        await ExecCommandTool(session=session).run(ExecCommandArgs(cmd="run", max_output_tokens=1))
+        await session.pty_exec_start("run", max_output_tokens=1)
     assert exc.value.context["reason"] == "output_limit_exceeded"
     assert exc.value.retryable is False
     assert exc.value.__context__ is None
@@ -457,8 +566,47 @@ async def test_process_log_overflow_stops_reading_before_wait_or_retry(
     process.delete.assert_awaited_once()
 
 
-async def test_pty_overflow_cleans_up_without_polling(
+async def test_shell_reports_overflow_and_continues_run(
     cloud: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(v2, "_PTY_OUTPUT_LIMIT_BYTES", 4)
+    model = ScriptedModel(
+        [
+            [
+                function_call(
+                    "exec_command", {"cmd": "run", "max_output_tokens": 1}, call_id="large"
+                )
+            ],
+            [get_final_output_message("recovered")],
+        ]
+    )
+    agent = SandboxAgent(name="worker", capabilities=[Shell()], model=model)
+
+    async def logs(*, encoding: str) -> AsyncIterator[Any]:
+        yield SimpleNamespace(type="log", frame=SimpleNamespace(data="YWJjZGU="))
+
+    process = SimpleNamespace(stream_logs=logs, delete=AsyncMock())
+    backend = cloud.v2.create.return_value
+    backend.process.start.return_value = process
+    async with DaytonaV2SandboxClient() as client:
+        result = await Runner.run(
+            agent,
+            "go",
+            run_config=RunConfig(
+                sandbox=SandboxRunConfig(client=client, snapshot=NoopSnapshot(id="n"))
+            ),
+        )
+    assert result.final_output == "recovered"
+    output = model.calls[1].input[-1]["output"]
+    assert "output limit" in output and "file" in output
+    assert "abcde" not in output
+    backend.process.start.assert_awaited_once()
+    process.delete.assert_awaited_once()
+
+
+@pytest.mark.parametrize("use_tool", [False, True])
+async def test_pty_overflow_cleans_up_without_polling(
+    cloud: Any, monkeypatch: pytest.MonkeyPatch, use_tool: bool
 ) -> None:
     monkeypatch.setattr(v2, "_PTY_OUTPUT_LIMIT_BYTES", 4)
     session = await DaytonaV2SandboxClient().create()
@@ -480,8 +628,15 @@ async def test_pty_overflow_cleans_up_without_polling(
     assert first.process_id is not None
     resume.set()
     await asyncio.wait_for(deleted.wait(), timeout=3)
-    with pytest.raises(ExecTransportError, match="output limit"):
-        await session.pty_write_stdin(session_id=first.process_id, chars="input")
+    if use_tool:
+        output = await WriteStdinTool(session=session).run(
+            WriteStdinArgs(session_id=first.process_id, chars="input")
+        )
+        assert "output limit" in output and "file" in output
+        assert "Process running" not in output
+    else:
+        with pytest.raises(ExecTransportError, match="output limit"):
+            await session.pty_write_stdin(session_id=first.process_id, chars="input")
     connection.write.assert_not_awaited()
     process.wait.assert_not_awaited()
     with pytest.raises(PtySessionNotFoundError):
@@ -565,7 +720,10 @@ async def test_paused_memory_restored_after_failed_reentry(cloud: Any) -> None:
     backend.delete.assert_not_awaited()
 
 
-async def test_snapshot_round_trip_after_deleted_lookup(cloud: Any, tmp_path: Path) -> None:
+@pytest.mark.parametrize("deleted_state", ["destroying", "destroyed"])
+async def test_snapshot_round_trip_after_deleted_lookup(
+    cloud: Any, tmp_path: Path, deleted_state: str
+) -> None:
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode="w") as output:
         entry = tarfile.TarInfo("file")
@@ -579,7 +737,7 @@ async def test_snapshot_round_trip_after_deleted_lookup(cloud: Any, tmp_path: Pa
     await session.stop()
     await client.delete(session)
     backend.delete.assert_awaited_once()
-    cloud.v2.get.return_value = SimpleNamespace(id=backend.id, state="destroyed")
+    cloud.v2.get.return_value = SimpleNamespace(id=backend.id, state=deleted_state)
     backend.id = "sbx-new"
     resumed = await client.resume(session.state)
     assert resumed.state.sandbox_id == "sbx-new"

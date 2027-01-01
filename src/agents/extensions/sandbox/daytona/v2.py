@@ -62,8 +62,9 @@ class DaytonaV2SandboxClientOptions(BaseSandboxClientOptions):
     Use `image` for a registry reference or `sandbox_snapshot_name` for a registered
     Daytona v2 image. Omit both for the platform default.
     Resources specify CPU cores and memory and disk in GiB. `auto_stop_interval` is in
-    minutes. `timeout_seconds` is the separate wall-clock lifetime per start. Omit it
-    to inherit the project or platform lifetime, which can be as short as five minutes.
+    minutes and does not extend the wall-clock lifetime per start. Set `timeout_seconds`
+    to allow time for the run and workspace persistence. The inherited lifetime can be
+    as short as five minutes. Expiry can interrupt a run before its workspace is saved.
     Set `pause_on_exit` to keep the disk across stop and start. Processes do not survive.
     """
 
@@ -152,11 +153,21 @@ class DaytonaV2SandboxSession(_DaytonaSession):
             self._ownership = "released"
 
     async def _ensure_ready(self) -> None:
+        from daytona.v2 import RequestTimeoutError
+
         sandbox = self._sandbox
         timeout = self.state.start_timeout
         if self._ownership == "restored":
             # A previous retry may have timed out after Daytona accepted the request.
             await asyncio.wait_for(sandbox.refresh_data(), timeout)
+        if sandbox.state in ("stopping", "pausing") and not sandbox.start_pending:
+            # A lookup can lag behind shutdown. A failed pause returns to started.
+            targets = (
+                ("stopped", "paused", "started")
+                if sandbox.state == "pausing"
+                else ("stopped", "paused")
+            )
+            await sandbox.wait(until=targets, timeout=timeout)
         if sandbox.state not in ("stopped", "paused") or sandbox.start_pending:
             if sandbox.state != "started":
                 await sandbox.wait(timeout=timeout)
@@ -165,7 +176,18 @@ class DaytonaV2SandboxSession(_DaytonaSession):
             return
         paused = sandbox.state == "paused"
         start = sandbox.resume if paused else sandbox.start
-        _, cancelled = await _settle(start(timeout=timeout, queue_timeout_seconds=timeout))
+
+        async def wake() -> None:
+            try:
+                await start(timeout=timeout, queue_timeout_seconds=timeout)
+            except RequestTimeoutError:
+                # This handle was idle before our request. Never cancel a pre-existing start.
+                if sandbox.start_pending:
+                    with suppress(Exception):
+                        await sandbox.stop(timeout=self.state.timeouts.cleanup_s)
+                raise
+
+        _, cancelled = await _settle(wake())
         self._ownership = "resumed" if paused else "started"
         if cancelled is not None:
             await self._rollback_failed_start(retained=True)
@@ -418,7 +440,8 @@ class DaytonaV2SandboxClient(BaseSandboxClient[DaytonaV2SandboxClientOptions]):
     If the create response is lost, the client repeats the same request once with
     the same idempotency key. Even after cancellation this can allocate a sandbox
     if the first request never arrived. Cleanup deletes a recovered sandbox on cancellation.
-    Keep the client open across runs and close it with `async with` or `await client.close()`.
+    Use one client per event loop and close it with `async with` or `await client.close()`.
+    Serialize runs that resume the same state. Each resumed session owns its sandbox.
     """
 
     backend_id = "daytona_v2"
@@ -511,8 +534,11 @@ class DaytonaV2SandboxClient(BaseSandboxClient[DaytonaV2SandboxClientOptions]):
             )
         policy: dict[str, int | str] = {}
         action = "stop" if state.pause_on_exit else "delete"
+        if state.pause_on_exit or state.timeout_seconds is not None:
+            # A persistent sandbox can otherwise auto-pause and reject stop() at shutdown.
+            policy["on_timeout"] = action
         if state.timeout_seconds is not None:
-            policy.update(timeout_seconds=state.timeout_seconds, on_timeout=action)
+            policy["timeout_seconds"] = state.timeout_seconds
         if state.auto_stop_interval:
             policy.update(idle_expiry_seconds=60 * state.auto_stop_interval, on_idle_timeout=action)
 
@@ -577,7 +603,7 @@ class DaytonaV2SandboxClient(BaseSandboxClient[DaytonaV2SandboxClientOptions]):
             sandbox = await self._daytona.v2.get(state.sandbox_id)
         except NotFoundError:
             sandbox = None
-        if sandbox is None or sandbox.state == "destroyed":
+        if sandbox is None or sandbox.state in ("destroying", "destroyed"):
             if isinstance(state.snapshot, NoopSnapshot) and state._requires_local_read():
                 raise ValueError(_LOCAL_SOURCE_ERROR)
             return await self._create_session(state.model_copy())
