@@ -215,7 +215,28 @@ The Vercel example stays on the non-PTY path on purpose. It covers command execu
 
 ## Daytona
 
-### Setup
+### Daytona Cloud v2
+
+For CPU sandboxes on new Daytona accounts, install the base Agents SDK and `daytona>=2.20,<3` in a separate environment. The `daytona` extra pins the incompatible 0.x package. Set `DAYTONA_API_KEY` and `OPENAI_API_KEY` in the environment.
+
+Use the following configuration with a sandbox agent. Set a wall-clock lifetime for workloads that need longer than the platform default of five minutes. The idle timeout is separate.
+
+```python
+from agents import RunConfig, Runner
+from agents.extensions.sandbox.daytona import DaytonaV2SandboxClient, DaytonaV2SandboxClientOptions
+from agents.sandbox import SandboxAgent, SandboxRunConfig
+
+
+async def run_on_daytona(agent: SandboxAgent, question: str):
+    async with DaytonaV2SandboxClient() as client:
+        options = DaytonaV2SandboxClientOptions(timeout_seconds=1800)
+        config = SandboxRunConfig(client=client, options=options)
+        return await Runner.run(agent, question, run_config=RunConfig(sandbox=config))
+```
+
+The client uses the platform default Linux image unless you supply a registry reference in `image` or a registered image name in `sandbox_snapshot_name`. By default the runner deletes the sandbox on exit. Set `pause_on_exit=True` to retain its disk across stop and start. Retained resources can incur charges. Use the original client for custom API URLs, existing v0 sessions and `DaytonaCloudBucketMountStrategy`.
+
+### Daytona v0 setup
 
 Install the repo extra:
 
@@ -230,7 +251,7 @@ export OPENAI_API_KEY=...
 export DAYTONA_API_KEY=...
 ```
 
-### Run
+### Run the v0 example
 
 ```bash
 uv run python examples/sandbox/extensions/daytona/daytona_runner.py --stream

@@ -36,6 +36,10 @@ try:
         DaytonaSandboxSession as DaytonaSandboxSession,
         DaytonaSandboxSessionState as DaytonaSandboxSessionState,
         DaytonaSandboxTimeouts as DaytonaSandboxTimeouts,
+        DaytonaV2SandboxClient as DaytonaV2SandboxClient,
+        DaytonaV2SandboxClientOptions as DaytonaV2SandboxClientOptions,
+        DaytonaV2SandboxSession as DaytonaV2SandboxSession,
+        DaytonaV2SandboxSessionState as DaytonaV2SandboxSessionState,
     )
 
     _HAS_DAYTONA = True
@@ -124,6 +128,10 @@ if _HAS_DAYTONA:
             "DaytonaSandboxSession",
             "DaytonaSandboxSessionState",
             "DaytonaSandboxTimeouts",
+            "DaytonaV2SandboxClient",
+            "DaytonaV2SandboxClientOptions",
+            "DaytonaV2SandboxSession",
+            "DaytonaV2SandboxSessionState",
         ]
     )
 

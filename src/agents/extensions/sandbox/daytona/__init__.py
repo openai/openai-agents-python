@@ -15,6 +15,12 @@ from .sandbox import (
     DaytonaSandboxSessionState,
     DaytonaSandboxTimeouts,
 )
+from .v2 import (
+    DaytonaV2SandboxClient,
+    DaytonaV2SandboxClientOptions,
+    DaytonaV2SandboxSession,
+    DaytonaV2SandboxSessionState,
+)
 
 __all__ = [
     "DEFAULT_DAYTONA_WORKSPACE_ROOT",
@@ -25,6 +31,10 @@ __all__ = [
     "DaytonaSandboxSession",
     "DaytonaSandboxSessionState",
     "DaytonaSandboxTimeouts",
+    "DaytonaV2SandboxClient",
+    "DaytonaV2SandboxClientOptions",
+    "DaytonaV2SandboxSession",
+    "DaytonaV2SandboxSessionState",
     "ExposedPortUnavailableError",
     "InvalidManifestPathError",
     "WorkspaceArchiveReadError",
