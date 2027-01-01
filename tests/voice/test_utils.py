@@ -122,6 +122,30 @@ def test_quoted_sentence_is_emitted_before_next_sentence(quotes: str) -> None:
     assert get_sentence_based_splitter()(sentence + " Next ") == (sentence, "Next ")
 
 
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "(This is a complete sentence.)",
+        "A sentence in [brackets.]",
+        "She said, \"He yelled 'Stop!'\"",
+    ],
+    ids=["parentheses", "brackets", "nested_quotes"],
+)
+def test_split_keeps_closing_marks_with_the_sentence(sentence: str) -> None:
+    split = get_sentence_based_splitter()
+
+    assert split(sentence + " Next ") == (sentence, "Next ")
+    assert _stream(sentence + " Next", chunk_size=1) == [sentence, "Next"]
+
+
+def test_ascii_closing_marks_require_whitespace_and_following_text() -> None:
+    split = get_sentence_based_splitter()
+    sentence = "(This is a complete sentence.)"
+
+    assert split(sentence + " ") == ("", sentence + " ")
+    assert split(sentence + "Next") == ("", sentence + "Next")
+
+
 def test_quoted_sentence_boundaries_can_span_streamed_deltas() -> None:
     question = "She asked, “Is this a complete sentence?”"
     answer = "He shouted, 'This is a complete sentence!'"
