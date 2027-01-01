@@ -173,9 +173,67 @@ def test_translate_file_rejects_changed_link_destinations_before_writing(
     monkeypatch.setattr(
         translate_docs, "translate_chunk", lambda chunk, instructions: chunk.replace(")", "-new)")
     )
-    with pytest.raises(ValueError, match="Protected Markdown changed"):
+    with pytest.raises(ValueError, match="Protected Markdown changed.*LINK_DEST_T0_0000") as exc:
         translate_docs.translate_file(str(source), str(target), "ja")
+    assert "-new" not in str(exc.value)
     assert target.read_text(encoding="utf-8") == "Previous translation"
+
+
+def test_translate_file_retries_a_reference_link_joined_to_a_parenthetical(
+    translate_docs: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "index.md"
+    target = tmp_path / "ko.md"
+    source.write_text(
+        "See [History](#history).\n\n[`option`][agents.option] (default `False`).",
+        encoding="utf-8",
+    )
+    prompts: list[str] = []
+
+    def translate_chunk(chunk: str, instructions: str) -> str:
+        prompts.append(instructions)
+        # Losing just the space creates a new destination despite preserving every placeholder.
+        if len(prompts) == 1:
+            return chunk.replace("] (default", "](private-value")
+        return chunk.replace("default", "기본값")
+
+    monkeypatch.setattr(translate_docs, "translate_chunk", translate_chunk)
+    translate_docs.translate_file(str(source), str(target), "ko")
+
+    assert len(prompts) == 2
+    assert "[label][reference] (default value)" in prompts[0]
+    assert "unexpected link destination on translated line 3" in prompts[1]
+    assert "Keep a space between [label][reference] and (details)" in prompts[1]
+    assert "private-value" not in prompts[1]
+    assert target.read_text(encoding="utf-8").endswith(
+        "See [History](#history).\n\n[`option`][agents.option] (기본값 `False`)."
+    )
+
+
+def test_translate_file_reports_each_failed_check_without_writing(
+    translate_docs: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "index.md"
+    target = tmp_path / "ko.md"
+    source.write_text("Use `run`.\n\n```python\nrun()\n```", encoding="utf-8")
+    responses = iter(
+        [
+            "CODE_BLOCK_T0_000",
+            "Use `INLINE_CODE_T0_0000` and `private-value`.\n\nCODE_BLOCK_T0_000",
+            "Use `INLINE_CODE_T0_0000`.\n\n    CODE_BLOCK_T0_000",
+        ]
+    )
+    monkeypatch.setattr(translate_docs, "translate_chunk", lambda *_: next(responses))
+
+    with pytest.raises(ValueError, match="Protected Markdown changed") as exc:
+        translate_docs.translate_file(str(source), str(target), "ko")
+
+    message = str(exc.value)
+    assert "attempt 1: expected `INLINE_CODE_T0_0000` exactly once, found 0" in message
+    assert "attempt 2: restored inline code spans changed" in message
+    assert "attempt 3: restored fenced code blocks changed" in message
+    assert "private-value" not in message
+    assert not target.exists()
 
 
 def test_ref_pages_are_skipped_with_windows_separators(
