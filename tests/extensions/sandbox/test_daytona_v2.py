@@ -39,6 +39,7 @@ from agents.sandbox.errors import (
 )
 from agents.sandbox.session import CallbackSink, Instrumentation, SandboxSessionState
 from agents.sandbox.snapshot import LocalSnapshot, NoopSnapshot
+from agents.sandbox.util.retry import iter_exception_chain
 from agents.testing import ScriptedModel
 from tests.test_responses import get_final_output_message
 
@@ -821,6 +822,7 @@ async def test_cancelled_create_reconciles_before_cleanup(cloud: Any, recovered:
     api = cloud.v2
     accepted = asyncio.Event()
     disconnect = asyncio.Event()
+    recovery_timeout = _CreateTimeout()
     backend = api.create.return_value
     backend.state = "queued"
 
@@ -830,7 +832,7 @@ async def test_cancelled_create_reconciles_before_cleanup(cloud: Any, recovered:
             await disconnect.wait()
             raise _CreateDisconnect()
         if not recovered:
-            raise _CreateTimeout()
+            raise recovery_timeout
         return backend
 
     api.create.side_effect = create
@@ -846,7 +848,8 @@ async def test_cancelled_create_reconciles_before_cleanup(cloud: Any, recovered:
     if recovered:
         backend.delete.assert_awaited_once()
     else:
-        assert isinstance(cancelled.value.__context__, _CreateTimeout)
+        # Python 3.10 adds another CancelledError when awaiting the cancelled task.
+        assert recovery_timeout in iter_exception_chain(cancelled.value)
         backend.delete.assert_not_awaited()
 
 
