@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 from collections import Counter
+from collections.abc import Iterable
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -238,6 +239,7 @@ You must return **only** the translated markdown. Do not include any commentary,
 #########################
 - Never insert spaces immediately inside emphasis markers. Use `**bold**`, not `** bold **`.
 - Preserve every source inline-code span exactly once. Do not add, remove, duplicate, split, merge, or translate inline-code spans. Keep each span with the text it describes, but move it when target-language grammar requires a different word order.
+- Do not add links. Keep reference links in `[label][reference]` form. Always keep the space between a reference link and a parenthetical, including before a translated default value. Write `[label][reference] (default value)`, never `[label][reference](default value)`.
 - Preserve the number of emphasis markers from the source: if the source uses `**` or `__`, keep the same pair count.
 - Ensure one space after heading markers: `##Heading` -> `## Heading`.
 - Ensure one space after list markers: `-Item` -> `- Item`, `*Item` -> `* Item` (does not apply to `**`).
@@ -569,8 +571,12 @@ def restore_placeholders(markdown: str, replacements: dict[str, str]) -> str:
     return pattern.sub(lambda match: replacements[match.group(0)], markdown)
 
 
-def placeholders_preserved(markdown: str, placeholders: list[str]) -> bool:
-    return all(markdown.count(placeholder) == 1 for placeholder in placeholders)
+def placeholder_error(markdown: str, placeholders: Iterable[str]) -> str | None:
+    for placeholder in placeholders:
+        count = markdown.count(placeholder)
+        if count != 1:
+            return f"expected {placeholder} exactly once, found {count}"
+    return None
 
 
 def protect_inline_code(
@@ -608,6 +614,22 @@ def restore_code_blocks(markdown: str, code_blocks: list[str], *, namespace: str
 INLINE_LINK = re.compile(
     r"(?<!!)\[(?P<label>[^\[\]]*)\]\((?P<destination>(?:[^()\n]|\([^()\n]*\))*)\)"
 )
+
+
+def link_destination_error(markdown: str, expected: dict[str, str]) -> str | None:
+    # Report only source-generated identifiers and positions, never a translated URL or label.
+    destinations = {m["destination"]: m.start() for m in INLINE_LINK.finditer(markdown)}
+    for placeholder in expected:
+        if placeholder not in destinations:
+            return f"expected {placeholder} as a whole link destination"
+    for destination, offset in destinations.items():
+        if destination not in expected:
+            line = markdown.count("\n", 0, offset) + 1
+            reason = f"unexpected link destination on translated line {line}"
+            if offset and markdown[offset - 1] == "]":
+                reason += ". Keep a space between [label][reference] and (details)"
+            return reason
+    return placeholder_error(markdown, expected)
 
 
 def translate_chunk(chunk: str, instructions: str) -> str:
@@ -684,32 +706,39 @@ def translate_file(file_path: str, target_path: str, lang_code: str) -> None:
         inline_codes.extend(chunk_inline_codes)
     chunks = protected_chunks
 
+    placeholders = [
+        *(code_block_placeholder(namespace, idx) for idx in range(len(code_blocks))),
+        *(inline_code_placeholder(namespace, idx) for idx in range(len(inline_codes))),
+    ]
     instructions = built_instructions(languages[lang_code], lang_code)
-    translated_text = ""
+    failures: list[str] = []
     for _attempt in range(3):
-        translated_text = "\n".join(translate_chunk(chunk, instructions) for chunk in chunks)
-        # Each placeholder must still be a whole destination, even when links change order.
-        destinations = {m["destination"] for m in INLINE_LINK.finditer(translated_text)}
-        if destinations != link_destinations.keys() or not placeholders_preserved(
-            translated_text, list(link_destinations)
-        ):
+        prompt = instructions
+        # A page-level error can refer to a placeholder absent from an individual chunk.
+        if failures and len(chunks) == 1:
+            prompt += f"\nCorrect this error from the previous translation: {failures[-1]}.\n"
+        translated_text = "\n".join(translate_chunk(chunk, prompt) for chunk in chunks)
+        error = link_destination_error(translated_text, link_destinations)
+        if error:
+            failures.append(error)
             continue
         translated_text = restore_placeholders(translated_text, link_destinations)
-        placeholders = [
-            *(code_block_placeholder(namespace, idx) for idx in range(len(code_blocks))),
-            *(inline_code_placeholder(namespace, idx) for idx in range(len(inline_codes))),
-        ]
-        if not placeholders_preserved(translated_text, placeholders):
+        error = placeholder_error(translated_text, placeholders)
+        if error:
+            failures.append(error)
             continue
         translated_text = restore_inline_code(translated_text, inline_codes, namespace=namespace)
         translated_text = restore_code_blocks(translated_text, code_blocks, namespace=namespace)
-        if inline_code_spans_match(content, translated_text) and fenced_code_blocks_match(
-            content, translated_text
-        ):
+        if not fenced_code_blocks_match(content, translated_text):
+            failures.append("restored fenced code blocks changed or moved out of order")
+        elif not inline_code_spans_match(content, translated_text):
+            failures.append("restored inline code spans changed")
+        else:
             break
     else:
+        details = ", ".join(f"attempt {i}: {reason}" for i, reason in enumerate(failures, 1))
         raise ValueError(
-            f"Protected Markdown changed after 3 translation attempts for {file_path} to {lang_code}"
+            f"Protected Markdown changed after 3 translation attempts for {file_path} to {lang_code} ({details})"
         )
 
     translated_text = preserve_heading_anchors(content, translated_text, name=target_path)
