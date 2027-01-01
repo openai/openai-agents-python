@@ -236,6 +236,8 @@ async def run_on_daytona(agent: SandboxAgent, question: str):
 
 The client uses the platform default Linux image unless you supply a registry reference in `image` or a registered image name in `sandbox_snapshot_name`. By default the runner deletes the sandbox on exit. Set `pause_on_exit=True` to retain its disk across stop and start. Retained resources can incur charges. Use the original client for custom API URLs, existing v0 sessions and `DaytonaCloudBucketMountStrategy`.
 
+Daytona v2 buffers up to 1 MiB of unread output per shell process, including output received while a tool call waits. If the next chunk would exceed that limit, the SDK stops reading, attempts to delete the process, and raises a non-retryable `ExecTransportError` on the current or next call. `max_output_tokens` only limits the text returned to the model. Redirect verbose output to a file and read it in smaller portions.
+
 ### Daytona v0 setup
 
 Install the repo extra:

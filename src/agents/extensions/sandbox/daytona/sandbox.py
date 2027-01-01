@@ -19,7 +19,7 @@ import shlex
 import time
 import uuid
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -458,7 +458,9 @@ class _DaytonaPtySessionEntry:
     last_used: float = field(default_factory=time.monotonic)
     exit_code: int | None = None
     worker_task: asyncio.Task[None] | None = None
-    transport_failed: bool = False
+    failure: Literal["process_stream_failed", "output_limit_exceeded"] | None = None
+    pending_output: bytearray = field(default_factory=bytearray)
+    close_task: asyncio.Task[None] | None = None
 
 
 class _DaytonaSession(BaseSandboxSession):
@@ -816,21 +818,11 @@ class _DaytonaSession(BaseSandboxSession):
             tty=tty,
         )
 
-        async def _on_data(chunk: bytes | str) -> None:
-            raw = (
-                chunk.encode("utf-8", errors="replace") if isinstance(chunk, str) else bytes(chunk)
-            )
-            async with entry.output_lock:
-                entry.output_chunks.append(raw)
-            entry.output_notify.set()
-
         process_id: int | None = None
         try:
             async with self._pty_lifecycle:
                 try:
-                    await self._launch_pty_process(
-                        entry, cmd_str, cwd, envs, exec_timeout, _on_data
-                    )
+                    await self._launch_pty_process(entry, cmd_str, cwd, envs, exec_timeout)
                     async with self._pty_lock:
                         process_id = allocate_pty_process_id(self._reserved_pty_process_ids)
                         self._reserved_pty_process_ids.add(process_id)
@@ -883,8 +875,15 @@ class _DaytonaSession(BaseSandboxSession):
         cwd: str,
         envs: dict[str, str],
         exec_timeout: float,
-        _on_data: Callable[[bytes | str], Awaitable[None]],
     ) -> None:
+        async def _on_data(chunk: bytes | str) -> None:
+            raw = (
+                chunk.encode("utf-8", errors="replace") if isinstance(chunk, str) else bytes(chunk)
+            )
+            async with entry.output_lock:
+                entry.output_chunks.append(raw)
+            entry.output_notify.set()
+
         daytona_session_id = entry.daytona_session_id
         if entry.tty:
             PtySize = _import_pty_size()
@@ -998,7 +997,7 @@ class _DaytonaSession(BaseSandboxSession):
                 session_id=session_id,
             )
 
-        if chars and not entry.transport_failed:
+        if chars and entry.failure is None:
             if not entry.tty:
                 raise RuntimeError("stdin is not available for this process")
             await asyncio.wait_for(
@@ -1033,15 +1032,19 @@ class _DaytonaSession(BaseSandboxSession):
         original_token_count: int | None,
         output_closed: bool,
     ) -> PtyExecUpdate:
-        if entry.transport_failed:
+        if entry.failure is not None:
             # The command may already have had side effects. Never replay it as a one-shot exec.
             await _settle_pty_cleanup(self._discard_pty_entry(process_id, entry))
             raise ExecTransportError(
                 command=(),
-                message="Daytona process communication failed. The command may have run.",
+                message=(
+                    "Daytona process exceeded the pending output limit. The command may have run."
+                    if entry.failure == "output_limit_exceeded"
+                    else "Daytona process communication failed. The command may have run."
+                ),
                 context={
                     "backend": self.state.type,
-                    "reason": "process_stream_failed",
+                    "reason": entry.failure,
                     "retry_safe": False,
                 },
                 retryable=False,

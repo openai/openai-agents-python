@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable
 from contextlib import suppress
 from functools import partial
 from pathlib import Path
@@ -48,6 +48,12 @@ from .sandbox import (
     _DaytonaSession,
     _DaytonaSessionState,
 )
+
+_PTY_OUTPUT_LIMIT_BYTES = 1024 * 1024
+
+
+class _OutputLimitExceeded(Exception):
+    """The next frame would exceed the unread output budget."""
 
 
 class DaytonaV2SandboxClientOptions(BaseSandboxClientOptions):
@@ -270,7 +276,6 @@ class DaytonaV2SandboxSession(_DaytonaSession):
         cwd: str,
         envs: dict[str, str],
         exec_timeout: float,
-        _on_data: Callable[[bytes | str], Awaitable[None]],
     ) -> None:
         from daytona.v2 import TerminalSize
 
@@ -289,37 +294,72 @@ class DaytonaV2SandboxSession(_DaytonaSession):
         entry.pty_handle, cancelled = await _settle(launch)
         if cancelled is not None:
             raise cancelled
-        entry.worker_task = asyncio.create_task(self._read_process(entry, _on_data))
+        entry.worker_task = asyncio.create_task(self._read_process(entry))
 
-    async def _read_process(
-        self, entry: _DaytonaPtySessionEntry, on_data: Callable[[bytes | str], Awaitable[None]]
-    ) -> None:
+    async def _read_process(self, entry: _DaytonaPtySessionEntry) -> None:
         handle = entry.pty_handle
+        pending = entry.pending_output
+
+        def append(chunk: bytes) -> None:
+            if len(chunk) > _PTY_OUTPUT_LIMIT_BYTES - len(pending):
+                raise _OutputLimitExceeded
+            pending.extend(chunk)
+
         try:
             if entry.tty:
                 async for chunk in handle:
-                    await on_data(chunk)
+                    append(chunk)
                 handle = handle.handle
             else:
                 async for event in handle.stream_logs(encoding="base64"):
                     if event.type == "log":
-                        await on_data(base64.b64decode(event.frame.data))
+                        data = event.frame.data
+                        # Reject oversized frames before allocating a decoded copy.
+                        remaining = _PTY_OUTPUT_LIMIT_BYTES - len(pending)
+                        if len(data) > 4 * ((remaining + 2) // 3):
+                            raise _OutputLimitExceeded
+                        append(base64.b64decode(data))
             entry.exit_code = (await handle.wait()).exit_code
+        except _OutputLimitExceeded:
+            entry.failure = "output_limit_exceeded"
+            pending.clear()
+            # The caller may never poll again. Stop the process and retain only the failure.
+            await self._close_pty_process(entry)
+            entry.pty_handle = None
         except Exception:
             # A real exit can lack a code. Record failure without retaining provider data.
-            entry.transport_failed = True
+            entry.failure = "process_stream_failed"
         finally:
             entry.output_closed.set()
-            entry.output_notify.set()
+
+    async def _collect_pty_output(
+        self,
+        *,
+        entry: _DaytonaPtySessionEntry,
+        yield_time_ms: int,
+        max_output_tokens: int | None,
+    ) -> tuple[bytes, int | None, bool]:
+        # Keep all unread bytes in the bounded buffer until the caller can take delivery.
+        with suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(entry.output_closed.wait(), timeout=yield_time_ms / 1000)
+        # Drain without waiting so the shared collector handles truncation and UTF-8 carry.
+        entry.output_chunks.append(bytes(entry.pending_output))
+        entry.pending_output.clear()
+        result = await super()._collect_pty_output(
+            entry=entry, yield_time_ms=0, max_output_tokens=max_output_tokens
+        )
+        if entry.output_chunks:
+            entry.pending_output.extend(entry.output_chunks.popleft())
+        return result
 
     async def _send_pty_input(self, entry: _DaytonaPtySessionEntry, chars: str) -> None:
-        if entry.transport_failed:
+        if entry.failure is not None:
             return
         try:
             await entry.pty_handle.write(chars)
         except Exception:
             # Finalization handles a reader failure that raced with this write.
-            if not entry.transport_failed:
+            if entry.failure is None:
                 raise
 
     async def pty_terminate_all(self) -> None:
@@ -331,6 +371,12 @@ class DaytonaV2SandboxSession(_DaytonaSession):
         await _settle_pty_cleanup(super()._terminate_pty_entry(entry))
 
     async def _close_pty_process(self, entry: _DaytonaPtySessionEntry) -> None:
+        # An overflow, a poll and session shutdown can all observe the same process.
+        if entry.close_task is None:
+            entry.close_task = asyncio.create_task(self._delete_pty_process(entry))
+        await _settle_pty_cleanup(entry.close_task)
+
+    async def _delete_pty_process(self, entry: _DaytonaPtySessionEntry) -> None:
         handle = entry.pty_handle
         if handle is None:
             return

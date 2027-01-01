@@ -24,6 +24,7 @@ from agents.extensions.sandbox.daytona import (
     DaytonaV2SandboxClientOptions,
     DaytonaV2SandboxSession,
     DaytonaV2SandboxSessionState,
+    v2,
 )
 from agents.sandbox import Manifest, SandboxAgent, SandboxRunConfig
 from agents.sandbox.capabilities.tools import ExecCommandArgs, ExecCommandTool
@@ -427,6 +428,122 @@ async def test_pty_disconnect_after_first_update_releases_process(
     with pytest.raises(PtySessionNotFoundError):
         await session.pty_write_stdin(session_id=first.process_id, chars="")
     await session.pty_terminate_all()
+    process.delete.assert_awaited_once()
+
+
+@pytest.mark.parametrize("frames", [("YWJj", "ZGU="), ("YWJjZGVmZw==",)])
+async def test_process_log_overflow_stops_reading_before_wait_or_retry(
+    cloud: Any, monkeypatch: pytest.MonkeyPatch, frames: tuple[str, ...]
+) -> None:
+    monkeypatch.setattr(v2, "_PTY_OUTPUT_LIMIT_BYTES", 4)
+    session = await DaytonaV2SandboxClient().create()
+    backend = cloud.v2.create.return_value
+
+    async def logs(*, encoding: str) -> AsyncIterator[Any]:
+        for data in frames:
+            yield SimpleNamespace(type="log", frame=SimpleNamespace(data=data))
+        pytest.fail("The reader should stop at the first excess byte.")
+
+    process = SimpleNamespace(stream_logs=logs, wait=AsyncMock(), delete=AsyncMock())
+    backend.process.start.return_value = process
+    with pytest.raises(ExecTransportError, match="output limit") as exc:
+        await ExecCommandTool(session=session).run(ExecCommandArgs(cmd="run", max_output_tokens=1))
+    assert exc.value.context["reason"] == "output_limit_exceeded"
+    assert exc.value.retryable is False
+    assert exc.value.__context__ is None
+    backend.exec.assert_not_awaited()
+    process.wait.assert_not_awaited()
+    process.delete.assert_awaited_once()
+
+
+async def test_pty_overflow_cleans_up_without_polling(
+    cloud: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(v2, "_PTY_OUTPUT_LIMIT_BYTES", 4)
+    session = await DaytonaV2SandboxClient().create()
+    resume = asyncio.Event()
+    deleted = asyncio.Event()
+
+    async def chunks() -> AsyncIterator[bytes]:
+        yield b"abcd"
+        await resume.wait()
+        yield b"1234"
+        yield b"5"
+
+    process = SimpleNamespace(wait=AsyncMock(), delete=AsyncMock(side_effect=deleted.set))
+    connection = MagicMock(handle=process, close=AsyncMock(), write=AsyncMock())
+    connection.__aiter__.side_effect = chunks
+    cloud.v2.create.return_value.pty.attach.return_value = connection
+    first = await session.pty_exec_start("run", tty=True, yield_time_s=0)
+    assert first.output == b"abcd"
+    assert first.process_id is not None
+    resume.set()
+    await asyncio.wait_for(deleted.wait(), timeout=3)
+    with pytest.raises(ExecTransportError, match="output limit"):
+        await session.pty_write_stdin(session_id=first.process_id, chars="input")
+    connection.write.assert_not_awaited()
+    process.wait.assert_not_awaited()
+    with pytest.raises(PtySessionNotFoundError):
+        await session.pty_write_stdin(session_id=first.process_id, chars="")
+    await session.pty_terminate_all()
+    connection.close.assert_awaited_once()
+    process.delete.assert_awaited_once()
+
+
+async def test_pty_drain_joins_inflight_overflow_cleanup(
+    cloud: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(v2, "_PTY_OUTPUT_LIMIT_BYTES", 4)
+    session = await DaytonaV2SandboxClient().create()
+    deleting = asyncio.Event()
+    release = asyncio.Event()
+
+    async def delete() -> None:
+        deleting.set()
+        await release.wait()
+
+    process = SimpleNamespace(delete=AsyncMock(side_effect=delete))
+    connection = MagicMock(handle=process, close=AsyncMock())
+    connection.__aiter__.return_value = [b"12345"]
+    cloud.v2.create.return_value.pty.attach.return_value = connection
+    start = asyncio.create_task(session.pty_exec_start("run", tty=True))
+    await asyncio.wait_for(deleting.wait(), timeout=3)
+    drain = asyncio.create_task(session.pty_terminate_all())
+    await asyncio.sleep(0)
+    assert not drain.done()
+    release.set()
+    await drain
+    with pytest.raises(ExecTransportError, match="output limit"):
+        await start
+    connection.close.assert_awaited_once()
+    process.delete.assert_awaited_once()
+
+
+async def test_pty_output_budget_resets_after_delivery_and_preserves_utf8(
+    cloud: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(v2, "_PTY_OUTPUT_LIMIT_BYTES", 4)
+    session = await DaytonaV2SandboxClient().create()
+    resume = asyncio.Event()
+
+    async def chunks() -> AsyncIterator[bytes]:
+        yield b"abc\xe2"
+        await resume.wait()
+        yield b"\x82\xac!"
+
+    process = SimpleNamespace(
+        wait=AsyncMock(return_value=SimpleNamespace(exit_code=0)), delete=AsyncMock()
+    )
+    connection = MagicMock(handle=process, close=AsyncMock())
+    connection.__aiter__.side_effect = chunks
+    cloud.v2.create.return_value.pty.attach.return_value = connection
+    first = await session.pty_exec_start("run", tty=True, yield_time_s=0)
+    assert first.output == b"abc"
+    assert first.process_id is not None
+    resume.set()
+    final = await session.pty_write_stdin(session_id=first.process_id, chars="")
+    assert final.output == "€!".encode()
+    assert final.exit_code == 0
     process.delete.assert_awaited_once()
 
 
