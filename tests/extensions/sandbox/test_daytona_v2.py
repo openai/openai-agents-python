@@ -26,11 +26,13 @@ from agents.extensions.sandbox.daytona import (
     DaytonaV2SandboxSessionState,
 )
 from agents.sandbox import Manifest, SandboxAgent, SandboxRunConfig
+from agents.sandbox.capabilities.tools import ExecCommandArgs, ExecCommandTool
 from agents.sandbox.entries import LocalFile
 from agents.sandbox.errors import (
     ExecTimeoutError,
     ExecTransportError,
     ExposedPortUnavailableError,
+    PtySessionNotFoundError,
     WorkspaceArchiveReadError,
     WorkspaceStartError,
 )
@@ -328,8 +330,8 @@ async def test_files_and_private_port(cloud: Any) -> None:
     assert exc.value.__context__ is None
 
 
-@pytest.mark.parametrize("tty", [False, True])
-async def test_process_output_and_cleanup(cloud: Any, tty: bool) -> None:
+@pytest.mark.parametrize(("tty", "exit_code"), [(False, 2), (True, 2), (False, None)])
+async def test_process_output_and_cleanup(cloud: Any, tty: bool, exit_code: int | None) -> None:
     session = await DaytonaV2SandboxClient().create()
     backend = cloud.v2.create.return_value
 
@@ -339,7 +341,7 @@ async def test_process_output_and_cleanup(cloud: Any, tty: bool) -> None:
 
     process = SimpleNamespace(
         stream_logs=logs,
-        wait=AsyncMock(return_value=SimpleNamespace(exit_code=2)),
+        wait=AsyncMock(return_value=SimpleNamespace(exit_code=exit_code)),
         delete=AsyncMock(),
     )
     backend.process.start.return_value = process
@@ -347,10 +349,85 @@ async def test_process_output_and_cleanup(cloud: Any, tty: bool) -> None:
     connection.__aiter__.return_value = [b"ok"]
     backend.pty.attach.return_value = connection
     update = await session.pty_exec_start("cmd", tty=tty)
-    assert (update.output, update.exit_code, update.process_id) == (b"ok", 2, None)
+    assert (update.output, update.exit_code, update.process_id) == (b"ok", exit_code, None)
+    process.wait.assert_awaited_once()
     process.delete.assert_awaited_once()
     if tty:
         connection.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("during_wait", [False, True])
+async def test_process_transport_failure_does_not_replay_command(
+    cloud: Any, during_wait: bool
+) -> None:
+    session = await DaytonaV2SandboxClient().create()
+    backend = cloud.v2.create.return_value
+
+    async def logs(*, encoding: str) -> AsyncIterator[Any]:
+        yield SimpleNamespace(type="log", frame=SimpleNamespace(data="b2s="))
+        if not during_wait:
+            raise ConnectionError("private provider details")
+
+    process = SimpleNamespace(
+        stream_logs=logs,
+        wait=AsyncMock(side_effect=ConnectionError("private provider details")),
+        delete=AsyncMock(),
+    )
+    backend.process.start.return_value = process
+    with pytest.raises(ExecTransportError) as exc:
+        await ExecCommandTool(session=session).run(ExecCommandArgs(cmd="perform-work"))
+    assert exc.value.retryable is False
+    assert exc.value.__context__ is exc.value.__cause__ is exc.value.cause is None
+    assert "private provider details" not in repr(exc.value)
+    backend.process.start.assert_awaited_once()
+    backend.exec.assert_not_awaited()
+    assert process.wait.await_count == int(during_wait)
+    await session.pty_terminate_all()
+    process.delete.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("chars", "during_write"), [("", False), ("input", False), ("input", True)]
+)
+async def test_pty_disconnect_after_first_update_releases_process(
+    cloud: Any, chars: str, during_write: bool
+) -> None:
+    session = await DaytonaV2SandboxClient().create()
+    disconnect = asyncio.Event()
+    disconnected = asyncio.Event()
+
+    async def chunks() -> AsyncIterator[bytes]:
+        yield b"ready"
+        await disconnect.wait()
+        disconnected.set()
+        raise ConnectionError("private provider details")
+
+    async def write(data: str) -> None:
+        disconnect.set()
+        await disconnected.wait()
+        raise ConnectionError("private write details")
+
+    process = SimpleNamespace(wait=AsyncMock(), delete=AsyncMock())
+    connection = MagicMock(handle=process, close=AsyncMock(), write=AsyncMock(side_effect=write))
+    connection.__aiter__.side_effect = chunks
+    cloud.v2.create.return_value.pty.attach.return_value = connection
+    first = await session.pty_exec_start("run", tty=True, yield_time_s=0)
+    assert first.process_id is not None
+    assert first.output == b"ready"
+    if not during_write:
+        disconnect.set()
+        await disconnected.wait()
+    with pytest.raises(ExecTransportError, match="Daytona") as exc:
+        await session.pty_write_stdin(session_id=first.process_id, chars=chars)
+    assert exc.value.__context__ is None
+    assert connection.write.await_count == int(during_write)
+    process.wait.assert_not_awaited()
+    connection.close.assert_awaited_once()
+    process.delete.assert_awaited_once()
+    with pytest.raises(PtySessionNotFoundError):
+        await session.pty_write_stdin(session_id=first.process_id, chars="")
+    await session.pty_terminate_all()
+    process.delete.assert_awaited_once()
 
 
 async def test_paused_memory_restored_after_failed_reentry(cloud: Any) -> None:

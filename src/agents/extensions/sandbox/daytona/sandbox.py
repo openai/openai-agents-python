@@ -458,6 +458,7 @@ class _DaytonaPtySessionEntry:
     last_used: float = field(default_factory=time.monotonic)
     exit_code: int | None = None
     worker_task: asyncio.Task[None] | None = None
+    transport_failed: bool = False
 
 
 class _DaytonaSession(BaseSandboxSession):
@@ -997,7 +998,7 @@ class _DaytonaSession(BaseSandboxSession):
                 session_id=session_id,
             )
 
-        if chars:
+        if chars and not entry.transport_failed:
             if not entry.tty:
                 raise RuntimeError("stdin is not available for this process")
             await asyncio.wait_for(
@@ -1032,6 +1033,19 @@ class _DaytonaSession(BaseSandboxSession):
         original_token_count: int | None,
         output_closed: bool,
     ) -> PtyExecUpdate:
+        if entry.transport_failed:
+            # The command may already have had side effects. Never replay it as a one-shot exec.
+            await _settle_pty_cleanup(self._discard_pty_entry(process_id, entry))
+            raise ExecTransportError(
+                command=(),
+                message="Daytona process communication failed. The command may have run.",
+                context={
+                    "backend": self.state.type,
+                    "reason": "process_stream_failed",
+                    "retry_safe": False,
+                },
+                retryable=False,
+            )
         exit_code = entry.exit_code if output_closed else None
         if output_closed:
             await self._discard_pty_entry(process_id, entry)

@@ -306,14 +306,21 @@ class DaytonaV2SandboxSession(_DaytonaSession):
                         await on_data(base64.b64decode(event.frame.data))
             entry.exit_code = (await handle.wait()).exit_code
         except Exception:
-            # A lost stream does not establish a successful exit.
-            entry.exit_code = None
+            # A real exit can lack a code. Record failure without retaining provider data.
+            entry.transport_failed = True
         finally:
             entry.output_closed.set()
             entry.output_notify.set()
 
     async def _send_pty_input(self, entry: _DaytonaPtySessionEntry, chars: str) -> None:
-        await entry.pty_handle.write(chars)
+        if entry.transport_failed:
+            return
+        try:
+            await entry.pty_handle.write(chars)
+        except Exception:
+            # Finalization handles a reader failure that raced with this write.
+            if not entry.transport_failed:
+                raise
 
     async def pty_terminate_all(self) -> None:
         async with self._pty_lifecycle:
