@@ -77,6 +77,38 @@ print(
     assert payload["shutdown_handler_registered"] is False
 
 
+def test_disabled_run_does_not_create_trace_client() -> None:
+    payload = _run_python(
+        """
+import json
+import os
+from unittest.mock import patch
+
+os.environ.pop("OPENAI_API_KEY", None)
+os.environ.pop("OPENAI_AGENTS_DISABLE_TRACING", None)
+os.environ["ALL_PROXY"] = "socks5://127.0.0.1:9"
+
+import httpx2
+from agents import Agent, RunConfig, Runner, get_trace_processors
+from agents.testing import ScriptedModel, assistant_message
+
+model = ScriptedModel([[assistant_message("ok")]])
+with patch("agents.tracing.processors.httpx2.Client", wraps=httpx2.Client) as client:
+    result = Runner.run_sync(
+        Agent(name="offline", model=model), "hello", run_config=RunConfig(tracing_disabled=True)
+    )
+    print(json.dumps({
+        "output": result.final_output,
+        "calls": len(model.calls),
+        "processors": len(get_trace_processors()),
+        "clients": client.call_count,
+    }))
+"""
+    )
+
+    assert payload == {"output": "ok", "calls": 1, "processors": 1, "clients": 0}
+
+
 def test_core_imports_respect_mcp_httpx_dependency() -> None:
     payload = _run_python(
         """

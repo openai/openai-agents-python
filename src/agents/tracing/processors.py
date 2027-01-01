@@ -91,8 +91,18 @@ class BackendSpanExporter(TracingExporter):
         self.max_delay = max_delay
         self._shutdown_event = threading.Event()
 
-        # Keep a client open for connection pooling across multiple export calls
-        self._client = httpx2.Client(timeout=httpx2.Timeout(timeout=60, connect=5.0))
+        self._client: httpx2.Client | None = None
+        self._client_lock = threading.Lock()
+        self._closed = False
+
+    def _get_client(self) -> httpx2.Client:
+        # Disabled runs still register the exporter. Only a send needs the pooled transport.
+        with self._client_lock:
+            if self._closed:
+                raise RuntimeError("Cannot send a request, as the client has been closed.")
+            if self._client is None:
+                self._client = httpx2.Client(timeout=httpx2.Timeout(timeout=60, connect=5.0))
+            return self._client
 
     def set_api_key(self, api_key: str):
         """Set the OpenAI API key for the exporter.
@@ -185,6 +195,11 @@ class BackendSpanExporter(TracingExporter):
             if self.project:
                 headers["OpenAI-Project"] = self.project
 
+            # Client setup may consume the remaining shutdown budget. Time each attempt after it.
+            if deadline is not None and time.monotonic() >= deadline:
+                return
+            client = self._get_client()
+
             # Exponential backoff loop
             attempt = 0
             delay = self.base_delay
@@ -207,7 +222,7 @@ class BackendSpanExporter(TracingExporter):
                     }
                     if request_timeout is not None:
                         request_kwargs["timeout"] = request_timeout
-                    response = self._client.post(**request_kwargs)
+                    response = client.post(**request_kwargs)
 
                     # If the response is successful, break out of the loop
                     if response.status_code < 300:
@@ -712,7 +727,11 @@ class BackendSpanExporter(TracingExporter):
 
     def close(self):
         """Close the underlying HTTP client."""
-        self._client.close()
+        with self._client_lock:
+            self._closed = True
+            client = self._client
+        if client is not None:
+            client.close()
 
     def _request_shutdown(self) -> None:
         self._shutdown_event.set()

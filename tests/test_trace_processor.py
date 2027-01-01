@@ -7,6 +7,7 @@ import textwrap
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
@@ -312,7 +313,6 @@ def test_batch_trace_processor_cleanup_preserves_exporter_filter(
             super().export([item for item in items if isinstance(item, Trace)])
 
     exporter = FilteringExporter(api_key="test_key")
-    exporter._client.close()
     exporter._client = httpx2.Client(transport=httpx2.MockTransport(handle_request))
     processor = BatchTraceProcessor(exporter=exporter)
     # Keep the batch queued until the chosen cleanup entry point drains it.
@@ -377,6 +377,33 @@ def test_batch_trace_processor_timed_shutdown_retries_final_drain(
         assert isinstance(timeout, httpx2.Timeout)
         assert timeout.read is not None and 0 < timeout.read <= 1.0
     exporter.close()
+
+
+@pytest.mark.parametrize("setup_seconds", [0.25, 1.0])
+def test_timed_shutdown_counts_client_setup_against_deadline(setup_seconds: float) -> None:
+    client = MagicMock()
+    client.post.return_value.status_code = 200
+
+    with patch("agents.tracing.processors.time") as clock:
+        clock.monotonic.return_value = 100.0
+
+        def create_client(**kwargs: Any) -> MagicMock:
+            clock.monotonic.return_value += setup_seconds
+            return client
+
+        with patch("httpx2.Client", side_effect=create_client):
+            exporter = BackendSpanExporter(api_key="test_key")
+            processor = BatchTraceProcessor(exporter=exporter)
+            processor._queue.put_nowait(get_span(processor))
+            processor.shutdown(timeout=1.0)
+
+    exporter.close()
+    client.close.assert_called_once()
+    if setup_seconds == 1.0:
+        client.post.assert_not_called()
+    else:
+        client.post.assert_called_once()
+        assert client.post.call_args.kwargs["timeout"].read == 0.75
 
 
 def test_batch_trace_processor_survives_exporter_exception():
@@ -602,8 +629,7 @@ def mock_processor():
 def test_backend_span_exporter_no_items(mock_client):
     exporter = BackendSpanExporter(api_key="test_key")
     exporter.export([])
-    # No calls should be made if there are no items
-    mock_client.return_value.post.assert_not_called()
+    mock_client.assert_not_called()
     exporter.close()
 
 
@@ -615,8 +641,7 @@ def test_backend_span_exporter_no_api_key(mock_client):
         exporter = BackendSpanExporter(api_key=None)
         exporter.export([get_span(mock_processor())])
 
-        # Should log an error and return without calling post
-        mock_client.return_value.post.assert_not_called()
+        mock_client.assert_not_called()
         exporter.close()
 
 
@@ -921,13 +946,14 @@ def test_tracing_atexit_cleanup_timeout_preserves_process_exit_code_on_504() -> 
                 pass
 
         client = Always504Client()
-        with patch("agents.tracing.processors.httpx2.Client", return_value=client):
-            exporter = BackendSpanExporter(
-                api_key="test_key",
-                max_retries=100,
-                base_delay=10.0,
-                max_delay=10.0,
-            )
+        # Keep the fake installed through the worker's first send and process shutdown.
+        patch("agents.tracing.processors.httpx2.Client", return_value=client).start()
+        exporter = BackendSpanExporter(
+            api_key="test_key",
+            max_retries=100,
+            base_delay=10.0,
+            max_delay=10.0,
+        )
         processor = BatchTraceProcessor(
             exporter=exporter,
             max_queue_size=1,
@@ -995,11 +1021,34 @@ def test_backend_span_exporter_request_error(mock_client):
 
 
 @patch("httpx2.Client")
-def test_backend_span_exporter_close(mock_client):
+def test_backend_span_exporter_close_before_use(mock_client):
     exporter = BackendSpanExporter(api_key="test_key")
     exporter.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        exporter.export([get_trace(mock_processor())])
+    mock_client.assert_not_called()
 
-    # Ensure underlying http client is closed
+
+@patch("httpx2.Client")
+def test_backend_span_exporter_reuses_and_closes_client(mock_client):
+    # Keep both sends in flight to verify the client lock does not serialize requests.
+    sending = threading.Barrier(2, timeout=5)
+
+    def post(**kwargs: Any) -> httpx2.Response:
+        sending.wait()
+        return httpx2.Response(200)
+
+    mock_client.return_value.post.side_effect = post
+    exporter = BackendSpanExporter(api_key="test_key")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(exporter.export, [get_trace(mock_processor())])
+        second = pool.submit(exporter.export, [get_span(mock_processor())])
+        first.result()
+        second.result()
+    exporter.close()
+
+    mock_client.assert_called_once()
+    assert mock_client.return_value.post.call_count == 2
     mock_client.return_value.close.assert_called_once()
 
 
@@ -1138,7 +1187,6 @@ def _exporter_capturing_posts(received: list[dict[str, Any]], **kwargs: Any) -> 
         return httpx2.Response(200)
 
     exporter = BackendSpanExporter(api_key="test_key", **kwargs)
-    exporter._client.close()
     exporter._client = httpx2.Client(transport=httpx2.MockTransport(handler))
     return exporter
 
