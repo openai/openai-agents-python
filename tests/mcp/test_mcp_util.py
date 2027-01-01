@@ -56,11 +56,11 @@ class Bar(BaseModel):
 Baz = TypeAdapter(dict[str, str])
 
 _URL_DERIVED_SECRET_SERVER_NAME = (
-    "streamable_http: https://user:s3cr3t_pw@mcp.example.test:8443/mcp"
+    "streamable_http: https://SECRET_URL_USERNAME:s3cr3t_pw@mcp.example.test:8443/mcp"
     "?api_key=SECRET_QS_KEY#SECRET_FRAGMENT"
 )
 _SANITIZED_SERVER_NAME = "streamable_http: https://mcp.example.test:8443/mcp"
-_SERVER_URL_SECRETS = ("user", "s3cr3t_pw", "SECRET_QS_KEY", "SECRET_FRAGMENT")
+_SERVER_URL_SECRETS = ("SECRET_URL_USERNAME", "s3cr3t_pw", "SECRET_QS_KEY", "SECRET_FRAGMENT")
 
 
 def _convertible_schema() -> dict[str, Any]:
