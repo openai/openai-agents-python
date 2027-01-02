@@ -627,6 +627,8 @@ class ToolExecutionPlan:
     approved_mcp_responses: list[RunItem] = _dc.field(default_factory=list)
     mcp_requests_with_callback: list[ToolRunMCPApprovalRequest] = _dc.field(default_factory=list)
 
+    deferred_agent_tools: list[ToolRunFunction] = _dc.field(default_factory=list)
+
     @property
     def has_interruptions(self) -> bool:
         return bool(self.pending_interruptions)
@@ -950,6 +952,7 @@ async def _select_function_tool_runs_for_resume(
     ],
     pending_interruption_adder: Callable[[ToolApprovalItem], None],
     pending_item_builder: Callable[[ToolRunFunction], ToolApprovalItem],
+    deferred_agent_tools: list[ToolRunFunction] | None = None,
 ) -> list[ToolRunFunction]:
     """Filter function tool runs during resume, honoring approvals and outputs."""
     selected: list[ToolRunFunction] = []
@@ -1005,6 +1008,8 @@ async def _select_function_tool_runs_for_resume(
         run._approval_evaluation = None
         pending_item = existing_pending if existing_pending is not None else current_item
         pending_interruption_adder(_issued_approval(context_wrapper, pending_item))
+        if deferred_agent_tools is not None and run.function_tool._is_agent_tool:
+            deferred_agent_tools.append(run)
 
     return selected
 
@@ -1109,6 +1114,7 @@ async def _execute_tool_plan(
             execute_function_tool_calls(
                 bindings=bindings,
                 tool_runs=plan.function_runs,
+                deferred_agent_tools=plan.deferred_agent_tools,
                 hooks=hooks,
                 context_wrapper=context_wrapper,
                 config=run_config,
@@ -1192,6 +1198,7 @@ async def _execute_tool_plan(
         ) = await execute_function_tool_calls(
             bindings=bindings,
             tool_runs=plan.function_runs,
+            deferred_agent_tools=plan.deferred_agent_tools,
             hooks=hooks,
             context_wrapper=context_wrapper,
             config=run_config,
