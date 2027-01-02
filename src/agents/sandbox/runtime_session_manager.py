@@ -7,6 +7,7 @@ import stat
 import sys
 import threading
 import unicodedata
+import uuid
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -193,10 +194,12 @@ class _SandboxSessionResources:
         session: BaseSandboxSession,
         client: BaseSandboxClient[Any] | None,
         owns_session: bool,
+        fresh_named: bool = False,
     ) -> None:
         self._session = session
         self._client = client
         self._owns_session = owns_session
+        self._fresh_named = fresh_named
         self._cleanup_lock = asyncio.Lock()
         self._cleaned = False
         self._started = False
@@ -222,6 +225,14 @@ class _SandboxSessionResources:
         if not self._owns_session or not self.can_persist or inner._workspace_incomplete:
             return None
         return self.state.snapshot
+
+    @property
+    def protected_seed(self) -> SnapshotBase | None:
+        session = self._session
+        inner = session._inner if isinstance(session, SandboxSession) else session
+        if self._fresh_named and inner._started_from_snapshot:
+            return self.snapshot_for_save
+        return None
 
     async def ensure_started(self) -> None:
         if self._started and await self._session.running():
@@ -530,7 +541,9 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
         for writer in snapshots.values():
             register(writer, writing=True)
 
-    async def cleanup(self) -> dict[str, object] | None:
+    async def cleanup(
+        self, *, failed: bool = False, recoverable: bool = False
+    ) -> dict[str, object] | None:
         should_trace_cleanup = bool(self._resources_by_agent)
         span_cm = (
             custom_span(
@@ -545,15 +558,32 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             release_error: Exception | None = None
             try:
                 # Validate the whole save before the first stop, but always release every session.
+                protected: set[_SandboxSessionResources] = set()
                 try:
                     self._check_snapshot_destinations()
+                    if failed:
+                        # Only sessions sharing one UnixLocal workspace can share a destination.
+                        forks: dict[SnapshotBase, SnapshotBase] = {}
+                        for resources in self._resources_by_agent.values():
+                            seed = resources.protected_seed
+                            if seed is None:
+                                continue
+                            protected.add(resources)
+                            if recoverable:
+                                if seed not in forks:
+                                    forks[seed] = seed.model_copy(update={"id": str(uuid.uuid4())})
+                                resources.state.snapshot = forks[seed]
+                        if forks:
+                            self._check_snapshot_destinations()
                 except BaseException as exc:
                     # Defer cancellation and process exits to run cleanup for every session.
                     cleanup_error = exc
                 save = cleanup_error is None
                 for resources in list(self._resources_by_agent.values()):
                     try:
-                        await resources.cleanup(save=save)
+                        await resources.cleanup(
+                            save=save and (recoverable or resources not in protected)
+                        )
                     except Exception as exc:
                         # Release errors cannot undo a successful stop or mask a later save failure.
                         if resources.stop_completed:
@@ -570,6 +600,10 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                     log_tool_action_warning(
                         logger, "Failed to release sandbox resources after stop", release_error
                     )
+                if protected and not recoverable:
+                    return None
+                if any(not resource.stop_completed for resource in protected):
+                    raise UserError("The recovery workspace could not be saved.")
                 return self.serialize_resume_state()
             finally:
                 self._resources_by_agent.clear()
@@ -670,6 +704,32 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                 run_as_user=run_as_user,
             )
 
+        fresh_named = isinstance(sandbox_config.snapshot, (LocalSnapshot, RemoteSnapshot))
+        if fresh_named and client.backend_id == "unix_local" and effective_manifest is not None:
+            # A new participant must not restore a different archive over a resumed workspace.
+            for entry in self._legacy_session_entries().values():
+                payload = self._session_payload_from_entry(entry)
+                if (
+                    payload is None
+                    or payload.get("type") != "unix_local"
+                    or payload.get("workspace_root_owned") is not False
+                ):
+                    continue
+                manifest = payload.get("manifest")
+                raw = payload.get("snapshot")
+                if (
+                    isinstance(manifest, dict)
+                    and manifest.get("root") == effective_manifest.root
+                    and isinstance(raw, dict)
+                    and raw.get("type") in ("local", "remote")
+                ):
+                    if SnapshotBase.parse(raw) != sandbox_config.snapshot:
+                        raise UserError(
+                            "Cannot join a shared UnixLocal workspace with a different snapshot."
+                        )
+                    # The session is new, but this workspace already belongs to the checkpoint.
+                    fresh_named = False
+
         options = sandbox_config.options
         if options is None and not client.supports_default_options:
             raise ValueError(
@@ -696,7 +756,12 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             archive_limits=archive_limits,
         )
         self._ensure_session_manifest_has_run_as_user(session=session, agent=agent)
-        return _SandboxSessionResources(session=session, client=client, owns_session=True)
+        return _SandboxSessionResources(
+            session=session,
+            client=client,
+            owns_session=True,
+            fresh_named=fresh_named,
+        )
 
     def _resolve_concurrency_limits(self) -> SandboxConcurrencyLimits:
         sandbox_config = self._require_sandbox_config()

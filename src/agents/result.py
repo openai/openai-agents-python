@@ -1382,6 +1382,21 @@ class RunResultStreaming(RunResultBase):
             tool_output_guardrail_results=self.tool_output_guardrail_results,
         )
 
+    def _sandbox_run_failed(self) -> bool:
+        # Reader cancellation can stop the wrapper after the worker succeeds.
+        worker = self._sandbox_wrapped_run_loop_task
+        if worker is not None and (
+            not worker.done() or worker.cancelled() or worker.exception() is not None
+        ):
+            return True
+        # Immediate cancellation may discard the notification but never the input veto.
+        if self._triggered_input_guardrail_result is not None:
+            return True
+        # Collect deferred errors even if no reader has drained the stream yet.
+        if self._stored_exception is None:
+            self._check_errors()
+        return self._stored_exception is not None
+
     def _check_errors(self):
         if (
             self.max_turns is not None

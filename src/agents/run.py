@@ -2954,7 +2954,11 @@ class AgentRunner:
                     finally:
                         # Release the sandbox and agent guard even if earlier cleanup is cancelled.
                         try:
-                            await sandbox_runtime.cleanup(completed_result)
+                            await sandbox_runtime.cleanup(
+                                completed_result,
+                                failed=returning_result is None,
+                                retained_state=isinstance(input, RunState),
+                            )
                         except Exception as error:
                             if returning_result is not None and (
                                 returning_result.interruptions

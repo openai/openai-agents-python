@@ -299,6 +299,7 @@ class BaseSandboxSession(abc.ABC):
     _start_workspace_root_ready: bool | None = None
     # Cleanup can call stop() after a failed start, even on a previously ready session.
     _workspace_incomplete: bool = False
+    _started_from_snapshot: bool = False
     _max_manifest_entry_concurrency: int | None = DEFAULT_MAX_MANIFEST_ENTRY_CONCURRENCY
     _max_local_dir_file_concurrency: int | None = DEFAULT_MAX_LOCAL_DIR_FILE_CONCURRENCY
     _archive_limits: SandboxArchiveLimits | None = None
@@ -409,6 +410,7 @@ class BaseSandboxSession(abc.ABC):
             provider_backend_id=self.state.type,
         )
         if await self.state.snapshot.restorable(dependencies=self.dependencies):
+            self._started_from_snapshot = True
             can_reuse_workspace = await self._can_reuse_restorable_snapshot_workspace()
             if can_reuse_workspace:
                 # The preserved workspace already matches the snapshot, so only rebuild ephemeral
