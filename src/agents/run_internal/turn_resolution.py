@@ -112,10 +112,15 @@ from ..items import (
 from ..lifecycle import RunHooks
 from ..logger import log_tool_action_error, logger
 from ..models import _persistent_reasoning
-from ..run_config import RunConfig, ToolErrorFormatterArgs
+from ..run_config import RunConfig, SandboxRunConfig, ToolErrorFormatterArgs
 from ..run_context import AgentHookContext, RunContextWrapper, TContext
 from ..run_error_handlers import RunErrorHandlers
-from ..run_state import RunState, _NestedApprovalOwner, _tool_results_may_end_run
+from ..run_state import (
+    RunState,
+    _existing_child_state,
+    _NestedApprovalOwner,
+    _tool_results_may_end_run,
+)
 from ..tool import (
     ApplyPatchTool,
     CodeInterpreterTool,
@@ -2244,14 +2249,17 @@ async def resolve_interrupted_turn(
                 has_pending = True
         return not has_pending
 
+    def _has_committed_function_output(call_id: str) -> bool:
+        return call_id not in approval_items_by_call_id and _has_output_item(
+            call_id, "function_call_output"
+        )
+
     def _function_output_exists(run: ToolRunFunction) -> bool:
         call_id = extract_tool_call_id(run.tool_call)
         if not call_id:
             return False
 
-        if call_id not in approval_items_by_call_id and _has_output_item(
-            call_id, "function_call_output"
-        ):
+        if _has_committed_function_output(call_id):
             return True
 
         pending_run_result = peek_agent_tool_run_result(
@@ -3184,6 +3192,34 @@ async def resolve_interrupted_turn(
                     )
                 )
                 rejected_function_call_ids.add(call_id)
+
+    # An active sibling may have answered its last question or lost its enabled wrapper.
+    # Check the whole saved batch before selecting calls or consuming any child result.
+    if len(stable_function_nested_results) > 1:
+        pending_sandboxes: list[tuple[dict[str, Any], SandboxRunConfig]] = []
+        for call_id, original_run in stale_functions.items():
+            cached = stable_function_nested_results.get(id(original_run.tool_call))
+            if _has_committed_function_output(call_id) or not has_pending_agent_tool_run(cached):
+                continue
+            child = _existing_child_state(cached)
+            # A child can pause again just before another tool fails the batch.
+            # Its result already holds the saved sandbox even without an issued state.
+            saved_sandbox = (
+                child._sandbox
+                if child is not None
+                else getattr(cached, "_sandbox_resume_state", None)
+            )
+            if not saved_sandbox:
+                continue
+            wrapper = current_functions.get(call_id, original_run).function_tool
+            resolve = wrapper._resolve_agent_tool_run_config
+            child_config = resolve(run_config) if resolve is not None else run_config
+            if child_config is not None and child_config.sandbox is not None:
+                pending_sandboxes.append((saved_sandbox, child_config.sandbox))
+        if len(pending_sandboxes) > 1:
+            from ..sandbox.runtime_session_manager import _check_sibling_snapshot_sources
+
+            _check_sibling_snapshot_sources(pending_sandboxes)
 
     collector_owned_call_ids = {
         *(_shell_call_id_from_run(run) for run in processed_response.shell_calls),

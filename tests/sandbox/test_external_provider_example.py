@@ -8,14 +8,15 @@ from unittest.mock import create_autospec
 import pytest
 from pydantic import ValidationError
 
-from agents import RunConfig, Runner
-from agents.sandbox import Manifest, SandboxAgent, SandboxRunConfig
+from agents import RunConfig, Runner, UserError
+from agents.sandbox import Manifest, RemoteSnapshotSpec, SandboxAgent, SandboxRunConfig
+from agents.sandbox.runtime_session_manager import _check_sibling_snapshot_sources
 from agents.sandbox.sandboxes.docker import (
     DockerSandboxClient,
     DockerSandboxClientOptions,
     DockerSandboxSessionState,
 )
-from agents.sandbox.session import BaseSandboxClientOptions, SandboxSession
+from agents.sandbox.session import BaseSandboxClientOptions, Dependencies, SandboxSession
 from agents.sandbox.snapshot import NoopSnapshot
 from agents.testing import ScriptedModel, assistant_message
 
@@ -108,6 +109,35 @@ def test_docker_state_round_trip_uses_real_delegate(provider: ModuleType) -> Non
     assert restored.container_id == state.container_id
     assert restored.session_id == state.session_id
     assert restored.image == state.image
+
+
+def test_sibling_restore_checks_the_delegates_snapshot_store(provider: ModuleType) -> None:
+    # Exercise the adapter with real serialized Docker state without starting a container.
+    from docker import DockerClient
+
+    connection = create_autospec(DockerClient, instance=True)
+
+    def checkpoint(name: str, store: object) -> tuple[dict[str, object], SandboxRunConfig]:
+        delegate = DockerSandboxClient(
+            connection, dependencies=Dependencies.with_values({"store": store})
+        )
+        client = provider.ExampleDockerClient(delegate)
+        state = DockerSandboxSessionState(
+            image="python:3.14-slim",
+            container_id=name,
+            manifest=Manifest(),
+            snapshot=RemoteSnapshotSpec(client_dependency_key="store").build("project"),
+        )
+        return {"session_state": client.serialize_session_state(state)}, SandboxRunConfig(
+            client=client, options=provider.ExampleDockerOptions(image=state.image)
+        )
+
+    store = object()
+    first = checkpoint("first", store)
+    _check_sibling_snapshot_sources([first, checkpoint("second", object())])
+    with pytest.raises(UserError, match="same remote snapshot"):
+        _check_sibling_snapshot_sources([first, checkpoint("second", store)])
+    assert not connection.mock_calls
 
 
 def test_example_options_reject_unsupported_network_setting(provider: ModuleType) -> None:

@@ -38,6 +38,8 @@ class ExampleDockerClient(BaseSandboxClient[ExampleDockerOptions]):
 
     def __init__(self, delegate: DockerSandboxClient) -> None:
         self.delegate = delegate
+        # The runner checks saved snapshot bindings before calling the delegate's resume method.
+        self._dependencies = delegate._dependencies
 
     async def create(
         self,
