@@ -371,6 +371,9 @@ class _WorkspaceArchive:
     store: object | None
     shared_root: str | None
     session: BaseSandboxSession | None
+    shared_forks: dict[tuple[str, SnapshotBase], SnapshotBase] = field(
+        default_factory=dict, compare=False
+    )
 
     @classmethod
     def capture(
@@ -767,19 +770,33 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                         # Only sessions sharing one UnixLocal workspace can share a destination.
                         forks: dict[SnapshotBase, SnapshotBase] = {}
                         for resources in self._resources_by_agent.values():
-                            seed = resources.protected_seed if failed else None
-                            if seed is not None:
-                                protected.add(resources)
-                                if not recoverable:
-                                    continue
-                            elif self._parents and resources.snapshot_for_save is not None:
+                            seed = resources.snapshot_for_save
+                            if seed is None:
+                                continue
+                            conflict = None
+                            if self._parents:
                                 archive = _WorkspaceArchive.live(resources.session)
-                                if any(archive.conflicts(parent) for parent in self._parents):
-                                    seed = archive.snapshot
-                            if seed is not None:
-                                if seed not in forks:
-                                    forks[seed] = seed.model_copy(update={"id": str(uuid.uuid4())})
-                                resources.state.snapshot = forks[seed]
+                                conflict = next(
+                                    (
+                                        parent
+                                        for parent in self._parents
+                                        if archive.conflicts(parent)
+                                    ),
+                                    None,
+                                )
+                            if conflict is None and not (failed and resources.protected_seed):
+                                continue
+                            protected.add(resources)
+                            if not recoverable:
+                                continue
+                            if seed not in forks:
+                                fork = seed.model_copy(update={"id": str(uuid.uuid4())})
+                                shared = resources.shared_workspace
+                                if conflict is not None and shared is not None:
+                                    # Descendants inherit this reservation across runner boundaries.
+                                    fork = conflict.shared_forks.setdefault(shared, fork)
+                                forks[seed] = fork
+                            resources.state.snapshot = forks[seed]
                         if forks:
                             self._check_snapshot_destinations()
                 except BaseException as exc:

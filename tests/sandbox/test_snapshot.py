@@ -9,7 +9,7 @@ import tarfile
 import uuid
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from unittest.mock import AsyncMock
 
 import pytest
@@ -2400,3 +2400,96 @@ async def test_nested_join_after_fork_preserves_approved_edit(tmp_path: Path) ->
     with pytest.raises(UserError, match="different snapshot"):
         await Runner.run(parent, state, run_config=config)
     assert (root / "note").read_text() == "approved"
+
+
+@pytest.mark.asyncio
+async def test_nested_shared_fork_preserves_later_pre_stop_edit(tmp_path: Path) -> None:
+    root = tmp_path / "shared"
+    manifest = Manifest(root=str(root))
+    snapshot = LocalSnapshot(id="project", base_path=tmp_path)
+
+    async def edit() -> None:
+        (root / "note").write_text("child edit")
+
+    class ChildClient(UnixLocalSandboxClient):
+        # Register on the runner-owned wrapper so the edit follows the grandchild's save.
+        async def create(self, **kwargs: Any) -> SandboxSession:
+            session = await super().create(**kwargs)
+            session.register_pre_stop_hook(edit)
+            return session
+
+    root.mkdir()
+    (root / "note").write_text("initial")
+    owner = UnixLocalSandboxClient(inherit_host_environment=False)
+    peer_config = RunConfig(
+        sandbox=SandboxRunConfig(client=owner, snapshot=snapshot), tracing_disabled=True
+    )
+
+    @tool(needs_approval=True)
+    def read() -> str:
+        return (root / "note").read_text()
+
+    grandchild = SandboxAgent(
+        name="grandchild",
+        default_manifest=manifest,
+        tools=[read],
+        model=ScriptedModel([[get_function_tool_call("read", "{}", call_id="read")]]),
+        tool_use_behavior="stop_on_first_tool",
+    )
+    child = SandboxAgent(
+        name="child",
+        default_manifest=manifest,
+        tools=[
+            grandchild.as_tool("join", "Join.", run_config=peer_config, failure_error_function=None)
+        ],
+        model=ScriptedModel([[get_function_tool_call("join", '{"input":"go"}', call_id="join")]]),
+        tool_use_behavior="stop_on_first_tool",
+    )
+    client = ChildClient(inherit_host_environment=False)
+    nested = RunConfig(
+        sandbox=SandboxRunConfig(client=client, snapshot=snapshot), tracing_disabled=True
+    )
+    parent = SandboxAgent(
+        name="parent",
+        tools=[child.as_tool("ask", "Ask.", run_config=nested, failure_error_function=None)],
+        model=ScriptedModel([[get_function_tool_call("ask", '{"input":"go"}', call_id="ask")]]),
+        tool_use_behavior="stop_on_first_tool",
+    )
+    session = await owner.create(snapshot=snapshot)
+    config = RunConfig(sandbox=SandboxRunConfig(session=session), tracing_disabled=True)
+    try:
+        pause = await Runner.run(parent, "go", run_config=config)
+        assert (root / "note").read_text() == "child edit"
+        state = await RunState.from_string(parent, pause.to_state().to_string())
+        state.approve(state.get_interruptions()[0])
+        result = await Runner.run(parent, state, run_config=config)
+        assert result.final_output == "child edit"
+        assert len(list(tmp_path.glob("*.tar"))) == 1
+        assert session.state.snapshot == snapshot
+    finally:
+        await session.aclose()
+        await owner.delete(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_nested_terminal_child_does_not_leave_untracked_archive(
+    tmp_path: Path, streamed: bool
+) -> None:
+    child = SandboxAgent(name="child", model=ScriptedModel([[assistant_message("ok")]]))
+    parent = SandboxAgent(
+        name="parent",
+        tools=[child.as_tool("ask", "Ask.", on_stream=(lambda _: None) if streamed else None)],
+        model=ScriptedModel([[get_function_tool_call("ask", '{"input":"go"}', call_id="ask")]]),
+        tool_use_behavior="stop_on_first_tool",
+    )
+    config = RunConfig(
+        sandbox=SandboxRunConfig(
+            client=UnixLocalSandboxClient(inherit_host_environment=False),
+            snapshot=LocalSnapshot(id="project", base_path=tmp_path),
+        ),
+        tracing_disabled=True,
+    )
+    result = await Runner.run(parent, "go", run_config=config)
+    assert result.final_output == "ok"
+    assert [path.name for path in tmp_path.glob("*.tar")] == ["project.tar"]
