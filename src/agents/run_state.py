@@ -41,6 +41,7 @@ from pydantic import BaseModel, StringConstraints, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, TypedDict, TypeVar
 
 from ._run_state_agent_identity import (
+    _agent_identity_groups,
     _build_agent_identity_keys_by_id,
     _build_agent_identity_map,
     _build_agent_map,
@@ -49,6 +50,8 @@ from ._run_state_agent_identity import (
     _has_legacy_hook_identity_ambiguity,
     _has_unsafe_declared_handoffs,
     _iter_agent_graph,
+    _model_order_groups,
+    _restore_handoff_identities,
     _skill_owner_routes,
     _unresolved_skill_owner,
 )
@@ -2424,7 +2427,9 @@ class RunState(Generic[TContext, TAgent]):
         if self._context is None:
             raise UserError("Cannot serialize RunState: No context")
 
-        if self._starting_agent is not None and _has_ambiguous_agent_owners(self._starting_agent):
+        if self._starting_agent is not None and _has_ambiguous_agent_owners(
+            _agent_identity_groups(self._starting_agent)
+        ):
             raise UserError(_AMBIGUOUS_AGENT_OWNERS)
 
         from .run_internal.run_steps import NextStepInterruption
@@ -2927,7 +2932,11 @@ class RunState(Generic[TContext, TAgent]):
         Hook instance attributes do not identify agents in schema 1.21 or later.
         Same-name agents that cannot be distinguished without those attributes are
         rejected. Older snapshots are rejected if hook state could have changed
-        their identity ordering. When a run is ready for its next model call, restoration
+        their identity ordering. Keep fixed handoff destinations unchanged. When model
+        settings can reorder namesakes, restoring approvals requires enough recorded
+        handoff evidence to identify one destination. Multiple possible destinations
+        or a custom callback can prevent restoration even with the original graph.
+        When a run is ready for its next model call, restoration
         also rejects a handoff destination distinguishable only by graph traversal order.
         Use unique names before starting new persistable runs. Renaming agents
         does not repair an ambiguous existing checkpoint.
@@ -3023,7 +3032,11 @@ class RunState(Generic[TContext, TAgent]):
         Hook instance attributes do not identify agents in schema 1.21 or later.
         Same-name agents that cannot be distinguished without those attributes are
         rejected. Older snapshots are rejected if hook state could have changed
-        their identity ordering. When a run is ready for its next model call, restoration
+        their identity ordering. Keep fixed handoff destinations unchanged. When model
+        settings can reorder namesakes, restoring approvals requires enough recorded
+        handoff evidence to identify one destination. Multiple possible destinations
+        or a custom callback can prevent restoration even with the original graph.
+        When a run is ready for its next model call, restoration
         also rejects a handoff destination distinguishable only by graph traversal order.
         Use unique names before starting new persistable runs. Renaming agents
         does not repair an ambiguous existing checkpoint.
@@ -3809,12 +3822,93 @@ def _build_handoffs_map(current_agent: Agent[Any]) -> dict[str, Handoff[Any, Age
     return handoffs_map
 
 
+def _restore_nested_approval_owners(
+    state: RunState[Any],
+    current_agent: Agent[Any],
+    interruptions: list[ToolApprovalItem],
+    groups: list[set[int]],
+) -> bool:
+    """Rebuild propagated questions from the independently restored child checkpoints."""
+    group_by_agent = {peer: index for index, group in enumerate(groups) for peer in group}
+
+    def question(item: ToolApprovalItem) -> tuple[int, tuple[str, str, str]] | None:
+        group_id = group_by_agent.get(id(item.agent))
+        if group_id is None:
+            return None
+        identity = tool_invocation_identity(
+            item.raw_item, tool_lookup_key=item.tool_lookup_key, tool_name=item.tool_name
+        )
+        return (group_id, identity) if identity is not None else None
+
+    positions: dict[tuple[int, tuple[str, str, str]], deque[int]] = {}
+    for index, item in enumerate(interruptions):
+        if item.agent is current_agent or id(item.agent) not in group_by_agent:
+            continue
+        key = question(item)
+        if key is None:
+            return False
+        positions.setdefault(key, deque()).append(index)
+    if not positions:
+        return True
+
+    # Call IDs are local to each child. Restore the complete set in outer call
+    # order, retaining each child's own request even when the leaf calls coincide.
+    for child in state._child_checkpoints(active_only=False):
+        for candidate in child.get_interruptions():
+            key = question(candidate)
+            if key is None or key not in positions:
+                continue
+            indexes = positions[key]
+            if not indexes:
+                return False
+            interruptions[indexes.popleft()] = candidate
+    return not any(positions.values())
+
+
+def _wrapper_state(context: RunContextWrapper[Any]) -> tuple[Any, ...]:
+    """Capture the SDK fields that a successful nested restore would replace."""
+    from .agent_tool_state import get_agent_tool_state_scope
+
+    return (
+        get_agent_tool_state_scope(context),
+        id(context.tool_input),
+        context.usage,
+        {key: vars(record) for key, record in context._approvals.items()},
+        {key: vars(invocation) for key, invocation in context._tool_invocations.items()},
+        context._restored_unbound_approval_call_ids,
+        context._allow_legacy_approval_binding_reconstruction,
+    )
+
+
+_StagedContexts = dict[RunContextWrapper[Any], tuple[RunContextWrapper[Any], tuple[Any, ...]]]
+
+
+def _publish_restored_contexts(state: RunState[Any], staged: _StagedContexts) -> None:
+    """Publish only reachable checkpoints after all nested owner checks succeed."""
+    from .agent_tool_state import set_agent_tool_state_scope
+
+    context = state._context
+    if context is not None and context in staged:
+        original, before = staged[context]
+        # Tool discovery can suspend. Keep this checkpoint independent if another
+        # run has used the supplied wrapper in the meantime.
+        if _wrapper_state(original) == before:
+            context._share_tool_state_with(original)
+            original.usage = context.usage
+            original.tool_input = context.tool_input
+            set_agent_tool_state_scope(original, state._agent_tool_state_scope_id)
+            state._context = original
+    for child in state._child_checkpoints(active_only=False):
+        _publish_restored_contexts(child, staged)
+
+
 async def _restore_pending_nested_agent_tool_runs(
     *,
     current_agent: Agent[Any],
     function_actions: Sequence[_DeserializedFunctionAction],
     scope_id: str | None = None,
     context_deserializer: ContextDeserializer | None = None,
+    staged_contexts: _StagedContexts | None = None,
     strict_context: bool = False,
     validation_error_factory: RunStateValidationErrorFactory = _default_run_state_validation_error,
 ) -> None:
@@ -3844,6 +3938,7 @@ async def _restore_pending_nested_agent_tool_runs(
                 initial_agent=nested_root_agent,
                 state_json=dict(nested_state_data),
                 context_deserializer=context_deserializer,
+                staged_contexts=staged_contexts,
                 strict_context=strict_context,
                 validation_error_factory=validation_error_factory,
             )
@@ -3851,7 +3946,8 @@ async def _restore_pending_nested_agent_tool_runs(
             # A lost child approval cannot be recovered by resuming the parent alone.
             if (
                 strict_context
-                or _known_run_state_error_message(error) == _MISSING_HOSTED_MCP_SERVER
+                or _known_run_state_error_message(error)
+                in (_MISSING_HOSTED_MCP_SERVER, _AMBIGUOUS_HANDOFF_DESTINATION)
                 or any(_protected_run_states(nested_state_data))
             ):
                 raise
@@ -3880,6 +3976,7 @@ async def _deserialize_processed_response(
     agent_identity_map: Mapping[str, Agent[Any]] | None = None,
     scope_id: str | None = None,
     context_deserializer: ContextDeserializer | None = None,
+    staged_contexts: _StagedContexts | None = None,
     strict_context: bool = False,
     program_call_ids: Collection[str] = (),
     completed_program_call_ids: Collection[str] = (),
@@ -4226,6 +4323,7 @@ async def _deserialize_processed_response(
         function_actions=function_actions,
         scope_id=scope_id,
         context_deserializer=context_deserializer,
+        staged_contexts=staged_contexts,
         strict_context=strict_context,
         validation_error_factory=validation_error_factory,
     )
@@ -5121,6 +5219,8 @@ async def _build_run_state_from_json(
     context_deserializer: ContextDeserializer | None = None,
     strict_context: bool = False,
     validation_error_factory: RunStateValidationErrorFactory = _default_run_state_validation_error,
+    *,
+    staged_contexts: _StagedContexts | None = None,
 ) -> RunState[Any, Agent[Any]]:
     """Shared helper to rebuild RunState from JSON payload.
 
@@ -5162,7 +5262,8 @@ async def _build_run_state_from_json(
             UserError,
         )
 
-    if _has_ambiguous_agent_owners(initial_agent):
+    groups = _agent_identity_groups(initial_agent)
+    if _has_ambiguous_agent_owners(groups):
         raise validation_error_factory(_AMBIGUOUS_AGENT_OWNERS, UserError)
 
     agent_identity_map = _build_agent_identity_map(initial_agent)
@@ -5177,6 +5278,24 @@ async def _build_run_state_from_json(
     ) != state_json.get("skill_catalog_digest"):
         raise validation_error_factory("Restore the original pinned skill catalog.", UserError)
     agent_map = _build_agent_map(initial_agent)
+    tracker = state_json.get("tool_use_tracker", {})
+    current_step_data = state_json.get("current_step")
+    transfers: dict[str, tuple[Agent[Any], Agent[Any]]] = {}
+    model_groups = _model_order_groups(groups)
+    if model_groups and (
+        (current_step_data and current_step_data.get("type") == "next_step_interruption")
+        or state_json["context"].get("function_tool_approvals")
+    ):
+        restored_owners = _restore_handoff_identities(
+            initial_agent, agent_identity_map, state_json, model_groups
+        )
+        if restored_owners is None:
+            raise validation_error_factory(_AMBIGUOUS_HANDOFF_DESTINATION, UserError)
+        renamed, transfers = restored_owners
+        # The runner hydrates this snapshot using the live graph on the next run.
+        if renamed:
+            tracker = {renamed.get(key, key): tools for key, tools in tracker.items()}
+
     required_policies = state_json.get("mcp_approval_agents", [])
     if not isinstance(required_policies, list) or any(
         not isinstance(key, str)
@@ -5198,7 +5317,6 @@ async def _build_run_state_from_json(
 
     # A completed handoff resumes directly on this agent, even when a filter removed
     # the transfer items. A traversal ordinal cannot identify it on another worker.
-    current_step_data = state_json.get("current_step")
     if (
         current_step_data
         and current_step_data.get("type") == "next_step_run_again"
@@ -5228,6 +5346,15 @@ async def _build_run_state_from_json(
             raise validation_error_factory(warning_message, UserError)
         logger.warning(warning_message)
 
+    publish_contexts = (
+        staged_contexts is None
+        and bool(groups)
+        and (isinstance(context_override, RunContextWrapper) or context_deserializer is not None)
+        and any(_nested_run_states(state_json))
+    )
+    if publish_contexts:
+        staged_contexts = {}
+    supplied: RunContextWrapper[Any] | None = None
     if isinstance(context_override, RunContextWrapper):
         if type(context_override) is not RunContextWrapper:
             raise validation_error_factory(
@@ -5235,7 +5362,7 @@ async def _build_run_state_from_json(
                 "provide the custom context value directly or wrap it in RunContextWrapper.",
                 UserError,
             )
-        context = context_override
+        context = supplied = context_override
     elif context_override is not None:
         context = RunContextWrapper(context=context_override)
     elif serialized_context is None:
@@ -5260,7 +5387,7 @@ async def _build_run_state_from_json(
                     "provide the custom context value directly or wrap it in RunContextWrapper.",
                     UserError,
                 )
-            context = rebuilt_context
+            context = supplied = rebuilt_context
         else:
             context = RunContextWrapper(context=rebuilt_context)
     elif isinstance(serialized_context, Mapping):
@@ -5279,6 +5406,10 @@ async def _build_run_state_from_json(
         context = RunContextWrapper(
             context=context.context, turn_input=context.turn_input, tool_input=context.tool_input
         )
+    elif staged_contexts is not None and supplied is not None:
+        # Rebuilding replaces the SDK-owned fields below. Preserve the application context.
+        context = copy.copy(supplied)
+        staged_contexts[context] = supplied, copy.deepcopy(_wrapper_state(supplied))
     context.usage = usage
     context._restored_unbound_approval_call_ids = set()
     context._allow_legacy_approval_binding_reconstruction = (schema_major, schema_minor) < (1, 15)
@@ -5427,6 +5558,7 @@ async def _build_run_state_from_json(
             agent_identity_map=agent_identity_map,
             scope_id=state._agent_tool_state_scope_id,
             context_deserializer=context_deserializer,
+            staged_contexts=staged_contexts,
             strict_context=strict_context,
             program_call_ids=program_call_ids,
             completed_program_call_ids=completed_program_call_ids,
@@ -5450,6 +5582,29 @@ async def _build_run_state_from_json(
         serialized_session_items = []
         state._session_items = state._merge_generated_items_with_processed()
         session_source_indexes = list(range(len(state._session_items)))
+    if transfers:
+        # Copied handoff items can have lost their identity suffix. Restore both
+        # histories from the same path so a second save cannot assign a false key.
+        call_counts = Counter(
+            call.call_id
+            for response in state._model_responses
+            for call in response.output
+            if isinstance(call, ResponseFunctionToolCall)
+        )
+        for history in (state._generated_items, state._session_items):
+            for item in history:
+                if isinstance(item, HandoffCallItem):
+                    # An ignored sibling may share an ID with a later successful call.
+                    edge = transfers.get(item.raw_item.call_id)
+                    if edge and call_counts[item.raw_item.call_id] == 1:
+                        item.agent = edge[0]
+                elif isinstance(item, HandoffOutputItem):
+                    transfer_id = item.raw_item.get("call_id")
+                    edge = transfers.get(transfer_id) if isinstance(transfer_id, str) else None
+                    if edge:
+                        item.agent = item.source_agent = edge[0]
+                        item.target_agent = edge[1]
+
     restored_session_indexes = {
         source_index: restored_index
         for restored_index, source_index in enumerate(session_source_indexes)
@@ -5622,6 +5777,11 @@ async def _build_run_state_from_json(
             )
             if approval_item is not None:
                 interruptions.append(approval_item)
+
+        if model_groups and not _restore_nested_approval_owners(
+            state, current_agent, interruptions, model_groups
+        ):
+            raise validation_error_factory(_AMBIGUOUS_HANDOFF_DESTINATION, UserError)
 
         from .run_internal.run_steps import NextStepInterruption
 
@@ -5834,7 +5994,7 @@ async def _build_run_state_from_json(
     state._generated_prompt_cache_key = (
         serialized_prompt_cache_key if isinstance(serialized_prompt_cache_key, str) else None
     )
-    state.set_tool_use_tracker_snapshot(state_json.get("tool_use_tracker", {}))
+    state.set_tool_use_tracker_snapshot(tracker)
     trace_data = state_json.get("trace")
     if isinstance(trace_data, Mapping):
         state._trace_state = TraceState.from_json(trace_data)
@@ -5861,6 +6021,8 @@ async def _build_run_state_from_json(
             if record is None or not record.completed:
                 raise validation_error_factory(_MISSING_HOSTED_MCP_SERVER, UserError)
 
+    if publish_contexts and staged_contexts:
+        _publish_restored_contexts(state, staged_contexts)
     return state
 
 

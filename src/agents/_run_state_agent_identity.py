@@ -15,10 +15,12 @@ from typing import Any, cast
 from openai.types.shared.reasoning import Reasoning
 
 from ._tool_identity import (
+    get_function_tool_approval_keys,
     get_function_tool_lookup_key_for_tool,
     get_function_tool_namespace,
     get_function_tool_qualified_name,
 )
+from ._tool_invocation import tool_invocation_identity_and_scope
 from .agent import Agent
 from .handoffs import Handoff
 from .logger import logger
@@ -663,9 +665,202 @@ def _has_ambiguous_reasoning_override(
     return False
 
 
-def _has_ambiguous_agent_owners(initial_agent: Agent[Any]) -> bool:
+def _model_order_groups(
+    groups: dict[tuple[str, int, str], list[Agent[Any]]],
+) -> list[set[int]]:
+    """Group agents whose saved ordinals may move with the model defaults."""
+    # Earlier sort fields and root priority keep their order across changes
+    # to the model and its settings. JSON settings carry no source marker.
+    buckets: dict[tuple[str, int, str], set[int]] = {}
+    for (name, priority, text), group in groups.items():
+        prefix = {k: v for k, v in json.loads(text).items() if k < "model"}
+        buckets.setdefault((name, priority, _stable_identity_text(prefix)), set()).update(
+            id(agent) for agent in group
+        )
+
+    return [peers for peers in buckets.values() if len(peers) > 1]
+
+
+def _fixed_handoff_path(
+    root: Agent[Any], saved: Mapping[str, Any], outputs: Mapping[str, Any], requests: set[str]
+) -> dict[str, tuple[Agent[Any], Agent[Any]]] | None:
+    """Follow executed transfers in response order, without invoking application callbacks."""
+    transfers: dict[str, str] = {}
+    invocations = saved["context"].get("tool_invocations", {})
+    for response in saved.get("model_responses", []):
+        for call in response.get("output", []):
+            if call.get("type") != "function_call":
+                continue
+            call_id = call["call_id"]
+            record = invocations.get(call_id)
+            if not record or not record.get("executed"):
+                continue
+            # The wrapper also records completed calls from earlier runs. A
+            # filtered dispatch with no registered output remains incomplete.
+            if record.get("completed") and call_id not in outputs and call_id not in requests:
+                continue
+            identity = tool_invocation_identity_and_scope(call, invocation_role="handoff")
+            if identity is None or identity[2] != record["approval_scope"]:
+                continue
+            if identity[3] != record["fingerprint"]:
+                return None
+            if call_id in transfers:
+                if not record.get("completed"):
+                    return None
+                continue
+
+            # Only the first handoff executes. An ignored sibling ID may be used on a later turn.
+            transfers[call_id] = call["name"]
+            break
+
+    if not outputs.keys() <= transfers.keys():
+        return None
+
+    # A visit is named by its arrival, the next departure or the current agent.
+    # Filters may remove the output, but model responses retain the ordered requests.
+    names = {len(transfers): saved["current_agent"]["name"]}
+    for index, call_id in enumerate(transfers):
+        if call_id in outputs:
+            item = outputs[call_id]
+            for visit, field in ((index, "source_agent"), (index + 1, "target_agent")):
+                name = item[field]["name"]
+                if names.setdefault(visit, name) != name:
+                    return None
+    if names.get(0, root.name) != root.name:
+        return None
+
+    sender = root
+    path: dict[str, tuple[Agent[Any], Agent[Any]]] = {}
+    for index, (call_id, tool_name) in enumerate(transfers.items(), start=1):
+        target: Agent[Any] | None = None
+        for route in sender.handoffs:
+            if isinstance(route, Handoff):
+                if route.is_enabled is False or route.tool_name != tool_name:
+                    continue
+                candidate = route._agent_ref() if route._agent_ref is not None else None
+            else:
+                if Handoff.default_tool_name(route) != tool_name:
+                    continue
+                candidate = route
+            if not isinstance(candidate, Agent):
+                return None
+            if index in names and candidate.name != names[index]:
+                continue
+            # Conditional aliases can agree on a destination without running their predicates.
+            if target is not None and candidate is not target:
+                return None
+            target = candidate
+        if target is None:
+            return None
+        path[call_id] = sender, target
+        sender = target
+    return path
+
+
+def _restore_handoff_identities(
+    root: Agent[Any],
+    agents: dict[str, Agent[Any]],
+    saved: Mapping[str, Any],
+    groups: list[set[int]],
+) -> tuple[dict[str, str], dict[str, tuple[Agent[Any], Agent[Any]]]] | None:
+    """Resolve saved approval owners and translate tracker keys to the live graph."""
+
+    def saved_key(ref: Any) -> str:
+        return ref if isinstance(ref, str) else ref.get("identity", ref["name"])
+
+    current = saved_key(saved["current_agent"])
+    decisions: dict[str, set[str]] = {}
+    for entry in saved["context"].get("function_tool_approvals", []):
+        decisions.setdefault(saved_key(entry["agent"]), set()).add(entry["tool_key"])
+    tracker = saved.get("tool_use_tracker", {})
+    candidates: dict[str, set[int]] = {}
+    live = {id(agent): key for key, agent in agents.items()}
+    # Earlier visits must keep their owners when a later interruption is saved again.
+    owners = set(tracker) | decisions.keys() | {current}
+    for peers in groups:
+        keys = {live[peer] for peer in peers}
+        candidates.update((key, peers.copy()) for key in keys & owners)
+    if not candidates:
+        return {}, {}
+
+    # An approved handoff commits before input filtering. Its output may move
+    # into original_input while the request survives in the paused turn. Skipped
+    # duplicates have no local request. Ignored and failed calls have tool results.
+    outputs: dict[str, Any] = {}
+    requests: set[str] = set()
+    results: set[str] = set()
+    for history in ("generated_items", "session_items"):
+        for item in saved.get(history, []):
+            if item.get("type") == "handoff_output_item":
+                outputs[item["raw_item"]["call_id"]] = item
+            elif item.get("type") == "handoff_call_item":
+                requests.add(item["raw_item"]["call_id"])
+            elif item.get("type") == "tool_call_output_item":
+                results.add(item["raw_item"].get("call_id"))
+    path = _fixed_handoff_path(root, saved, outputs, requests - results)
+    if path is None:
+        return None
+    destination = next(reversed(path.values()))[1] if path else root
+    visited = {id(target) for _, target in path.values()}
+    for saved_owner, choices in candidates.items():
+        if saved_owner == current:
+            choices.intersection_update({id(destination)})
+        elif saved_owner in tracker:
+            choices.intersection_update(visited)
+        # A shared wrapper can retain decisions for agents absent from this run.
+        # Only exclude owners whose configured tools are known without discovery.
+        if saved_owner in decisions and len(choices) > 1:
+            for peer in choices.copy():
+                agent = agents[live[peer]]
+                if type(agent) is not Agent or agent._all_mcp_servers():
+                    continue
+                tool_keys = {
+                    key
+                    for tool in agent._local_tools()
+                    if isinstance(tool, FunctionTool)
+                    for key in get_function_tool_approval_keys(
+                        tool_name=tool.name,
+                        tool_namespace=get_function_tool_namespace(tool),
+                        tool_lookup_key=get_function_tool_lookup_key_for_tool(tool),
+                        allow_bare_name_alias=True,
+                    )
+                }
+                if not decisions[saved_owner] <= tool_keys:
+                    choices.remove(peer)
+
+    # A filter that copies an item can lose its suffix. Only explicit identities
+    # can bind earlier keys. The final owner comes from the path itself.
+    for call_id, item in outputs.items():
+        source, target = path[call_id]
+        for field, agent in (("source_agent", source), ("target_agent", target)):
+            identity = item[field].get("identity")
+            if identity in candidates:
+                candidates[identity].intersection_update({id(agent)})
+
+    # Only forced assignments are safe. A proven destination cannot own a
+    # second key, even when the other transfer was removed by a history filter.
+    renamed: dict[str, str] = {}
+    positions = live.copy()
+    while candidates:
+        key = next((k for k, choices in candidates.items() if len(choices) == 1), None)
+        if key is None:
+            return None
+        owner = candidates.pop(key).pop()
+        for choices in candidates.values():
+            choices.discard(owner)
+        # Swap the displaced entry as well to preserve a one-to-one identity map.
+        position = positions[owner]
+        positions[id(agents[key])] = position
+        agents[key], agents[position] = agents[position], agents[key]
+        if key != live[owner]:
+            renamed[key] = live[owner]
+    return renamed, path
+
+
+def _has_ambiguous_agent_owners(
+    groups: dict[tuple[str, int, str], list[Agent[Any]]],
+) -> bool:
     """Whether a checkpoint would rely on an ambiguous owner."""
-    groups = _agent_identity_groups(initial_agent)
     for group in groups.values():
         if len(group) == 1:
             continue
