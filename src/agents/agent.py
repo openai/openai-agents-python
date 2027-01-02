@@ -989,6 +989,8 @@ class Agent(AgentBase, Generic[TContext]):
                     agent=context.agent,
                     run_config=resolved_run_config,
                 )
+                nested_context._sibling_reader = context._agent_tool_reader
+                context._agent_tool_reader = None
                 set_agent_tool_state_scope(nested_context, tool_state_scope_id)
                 if should_capture_tool_input:
                     nested_context.tool_input = params_data

@@ -1701,6 +1701,7 @@ class _FunctionToolBatchExecutor:
         *,
         bindings: AgentBindings[Any],
         tool_runs: list[ToolRunFunction],
+        deferred_agent_tools: Sequence[ToolRunFunction] = (),
         hooks: RunHooks[Any],
         context_wrapper: RunContextWrapper[Any],
         config: RunConfig,
@@ -1731,6 +1732,26 @@ class _FunctionToolBatchExecutor:
             tool_output_guardrail_results if tool_output_guardrail_results is not None else []
         )
         self.tool_state_scope_id = get_agent_tool_state_scope(context_wrapper)
+        from ..sandbox.runtime_session_manager import _SiblingArchives
+
+        self.sibling_archives = _SiblingArchives()
+        if tool_runs and len(tool_runs) + len(deferred_agent_tools) > 1:
+            for run in (*tool_runs, *deferred_agent_tools):
+                tool = run.function_tool
+                resolve = tool._resolve_agent_tool_run_config
+                if resolve is not None:
+                    result = peek_agent_tool_run_result(
+                        run.tool_call, scope_id=self.tool_state_scope_id
+                    )
+                    child_config = resolve(config)
+                    self.sibling_archives.register(
+                        id(run),
+                        tool._agent_instance,
+                        child_config.sandbox if child_config else None,
+                        resumed=result is not None,
+                        may_pause=tool.needs_approval is not False,
+                        receipt=run._sibling_fork,
+                    )
         self.task_states: dict[asyncio.Task[Any], _FunctionToolTaskState] = {}
         self.teardown_cancelled_tasks: set[asyncio.Task[Any]] = set()
         self.results_by_tool_run: dict[int, Any] = {}
@@ -1751,7 +1772,16 @@ class _FunctionToolBatchExecutor:
         list[FunctionToolResult], list[ToolInputGuardrailResult], list[ToolOutputGuardrailResult]
     ]:
         with cancel_tools_on_input_guardrail_rejection(self._cancel_tools_for_input_rejection):
-            return await self._execute()
+            try:
+                result = await self._execute()
+                # Inline approval decisions are final only after the batch settles.
+                for workspace in self.sibling_archives.shared:
+                    await workspace.publish_deferred()
+                return result
+            finally:
+                self.sibling_archives.gated.clear()
+                for workspace in self.sibling_archives.shared:
+                    workspace.discard()
 
     def _cancel_tools_for_input_rejection(self) -> None:
         self._stop_pending_tools(sibling_failure=False)
@@ -2037,6 +2067,10 @@ class _FunctionToolBatchExecutor:
                     tool_context=tool_context,
                     approval_evaluation=task_state.tool_run._approval_evaluation,
                 )
+                if approval_result is None or not isinstance(
+                    approval_result.run_item, ToolApprovalItem
+                ):
+                    self.sibling_archives.gated.discard(id(task_state.tool_run))
                 if approval_result is not None:
                     if isinstance(approval_result.run_item, ToolCallOutputItem):
                         _commit_tool_refusal(approval_result.run_item, self.tool_output_committer)
@@ -2384,6 +2418,9 @@ class _FunctionToolBatchExecutor:
                 task_state.in_post_invoke_phase = not _questions_to_offer(nested)
 
         try:
+            call = id(task_state.tool_run)
+            if call in self.sibling_archives.pending:
+                tool_context._agent_tool_reader = (self.sibling_archives, call)
             invocation_result = await _invoke_function_tool_with_metadata(
                 function_tool=func_tool,
                 context=tool_context,
@@ -2583,6 +2620,7 @@ async def execute_function_tool_calls(
     *,
     bindings: AgentBindings[Any],
     tool_runs: list[ToolRunFunction],
+    deferred_agent_tools: Sequence[ToolRunFunction] = (),
     hooks: RunHooks[Any],
     context_wrapper: RunContextWrapper[Any],
     config: RunConfig,
@@ -2597,6 +2635,7 @@ async def execute_function_tool_calls(
 ]:
     """Execute function tool calls with approvals, guardrails, and hooks."""
     return await _FunctionToolBatchExecutor(
+        deferred_agent_tools=deferred_agent_tools,
         bindings=bindings,
         tool_runs=tool_runs,
         hooks=hooks,

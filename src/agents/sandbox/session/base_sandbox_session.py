@@ -300,6 +300,7 @@ class BaseSandboxSession(abc.ABC):
     # Cleanup can call stop() after a failed start, even on a previously ready session.
     _workspace_incomplete: bool = False
     _started_from_snapshot: bool = False
+    _snapshot_capture: Callable[[io.IOBase], None] | None = None
     _workspace_join: Literal["live", "initialized"] | None = None
     _max_manifest_entry_concurrency: int | None = DEFAULT_MAX_MANIFEST_ENTRY_CONCURRENCY
     _max_local_dir_file_concurrency: int | None = DEFAULT_MAX_LOCAL_DIR_FILE_CONCURRENCY
@@ -511,7 +512,10 @@ class BaseSandboxSession(abc.ABC):
     async def _persist_snapshot(self) -> None:
         """Persist/snapshot the workspace."""
 
-        await snapshot_lifecycle.persist_snapshot(self)
+        if self._snapshot_capture is not None:
+            self._snapshot_capture(await self.persist_workspace())
+        else:
+            await snapshot_lifecycle.persist_snapshot(self)
 
     def _wrap_stop_error(self, error: Exception) -> Exception:
         """Return a provider-specific stop error, or the original error."""

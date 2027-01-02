@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from .items import ToolApprovalItem, TResponseInputItem
     from .run_config import RunConfig
     from .run_context import _ApprovalKey, _ApprovalRecord
+    from .sandbox.runtime_session_manager import _SiblingArchives
 
 
 def _assert_must_pass_tool_call_id() -> str:
@@ -118,6 +119,8 @@ class ToolContext(RunContextWrapper[TContext]):
         else:
             self.run_config = None
         # Internal adapter hook used to attach SDK-only custom data to the emitted output item.
+        self._agent_tool_reader: tuple[_SiblingArchives, int] | None = None
+        self._sibling_reader: tuple[_SiblingArchives, int] | None = None
         self._custom_data: dict[str, Any] | None = None
         self._function_tool_arguments: PreparedFunctionArguments | None = None
 

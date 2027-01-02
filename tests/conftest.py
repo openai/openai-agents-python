@@ -82,6 +82,7 @@ if sys.platform == "win32":
             "sandbox/test_runtime.py",
             "sandbox/test_session_manager.py",
             "sandbox/test_session_sinks.py",
+            "sandbox/test_sibling_snapshots.py",
             "sandbox/test_snapshot.py",
             "sandbox/test_unix_local.py",
             "sandbox/test_workspace_jsonl_sink.py",

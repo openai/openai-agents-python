@@ -82,6 +82,9 @@ class ToolRunFunction:
     function_tool: FunctionTool
     _approval_evaluation: FunctionToolApproval | None = dataclasses.field(default=None, repr=False)
 
+    _sibling_fork: dict[str, str] = dataclasses.field(
+        default_factory=dict, repr=False, kw_only=True
+    )
     omitted_mcp_arguments: MCPOmissions = dataclasses.field(
         default_factory=dict, init=False, repr=False
     )
