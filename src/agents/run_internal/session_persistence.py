@@ -546,11 +546,22 @@ def commit_server_response(
     return True
 
 
+_SESSION_RECONCILIATION_ERROR = (
+    "Cannot reconcile the pending Session write: history changed or is "
+    "ambiguous. Repair the original Session before resuming; do not rerun "
+    "the completed tool."
+)
+
+
 @dataclass
 class _SessionWrites:
     revision: int = 0
     pending: int = 0
     marker: Future[None] | None = None
+
+    def is_current(self, revision: int | None) -> bool:
+        # A peer can publish before its append returns and advances the revision.
+        return self.revision == revision and not self.pending
 
 
 @dataclass
@@ -559,7 +570,7 @@ class _SessionHistory:
     revision: int | None
 
     def is_current(self) -> bool:
-        return self.revision == self.writes.revision and not self.writes.pending
+        return self.writes.is_current(self.revision)
 
 
 # Session implementations need not be hashable, weak-referenceable or mutable.
@@ -624,7 +635,9 @@ def _session_write_revision() -> int | None:
 
 
 @asynccontextmanager
-async def _session_append(has_marker: bool) -> AsyncIterator[bool]:
+async def _session_append(
+    has_marker: bool, *, retry_revision: int | None = None
+) -> AsyncIterator[bool]:
     """Allow concurrent appends except while publishing a current inline marker."""
     history = _history.get()
     if history is None:
@@ -634,6 +647,9 @@ async def _session_append(has_marker: bool) -> AsyncIterator[bool]:
     writes = history.writes
     while True:
         with _writes_lock:
+            # Validate and reserve the retry together, before counting our own append.
+            if retry_revision is not None and not writes.is_current(retry_revision):
+                raise UserError(_SESSION_RECONCILIATION_ERROR)
             barrier = writes.marker
             if barrier is None:
                 current = history.is_current()
@@ -2542,10 +2558,9 @@ async def resume_pending_session_write(
         acknowledged = pending.get("append_acknowledged", False)
         before = pending["before"]
         committed = False
-        read_revision = None
+        read_revision = _session_write_revision()
         if before is None and not acknowledged:
             # Keep the initial read outside the marker reservation.
-            read_revision = _session_write_revision()
             before = await read_predecessor()
             append = True
         else:
@@ -2582,14 +2597,14 @@ async def resume_pending_session_write(
                     and observed[-(before_count + count) :] == (before or []) + batch[:count]
                     for count in range(_MAX_ITEMS_PER_REQUEST, len(batch), _MAX_ITEMS_PER_REQUEST)
                 )
+            if (history := _history.get()) is not None:
+                with _writes_lock:
+                    if not history.writes.is_current(read_revision):
+                        raise UserError(_SESSION_RECONCILIATION_ERROR)
             if (acknowledged and not committed) or (
                 not acknowledged and (partial or committed == unchanged)
             ):
-                raise UserError(
-                    "Cannot reconcile the pending Session write: history changed or is "
-                    "ambiguous. Repair the original Session before resuming; do not rerun "
-                    "the completed tool."
-                )
+                raise UserError(_SESSION_RECONCILIATION_ERROR)
             append = not acknowledged and unchanged
             # The original append can advance the wrapper generation even when it fails
             # atomically. Reconciled unchanged history is also safe to append against;
@@ -2615,7 +2630,10 @@ async def resume_pending_session_write(
                         wrapper._session_compaction_usage_target = None  # type: ignore[attr-defined]
                 wrapper._session_compaction_generation = observed_generation  # type: ignore[attr-defined]
         if append:
-            async with _session_append(bool(generated_markers)) as current:
+            retry_revision = read_revision if pending["before"] is not None else None
+            async with _session_append(
+                bool(generated_markers), retry_revision=retry_revision
+            ) as current:
                 if generated_markers and not current:
                     omit_stale_markers()
                     # Cleanup after a failed refresh must not reuse the original positions.
