@@ -2493,3 +2493,167 @@ async def test_nested_terminal_child_does_not_leave_untracked_archive(
     result = await Runner.run(parent, "go", run_config=config)
     assert result.final_output == "ok"
     assert [path.name for path in tmp_path.glob("*.tar")] == ["project.tar"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["both", "terminal", "delayed", "manifest", "overlapping"])
+async def test_nested_siblings_share_fork_across_partial_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    root = tmp_path / "shared"
+    root.mkdir()
+    note = root / "note"
+    note.write_text("initial")
+    delayed = case in ("delayed", "manifest")
+    manifest = Manifest(root=str(root))
+    if case == "manifest":
+        # Keep real file writes without launching a nested sandbox for chmod.
+        monkeypatch.setattr(BaseEntry, "_apply_metadata", AsyncMock())
+        manifest = Manifest(root=str(root), entries={"note": File(content=b"initial")})
+        note.unlink()
+    second_pauses = case != "terminal"
+    snapshot: LocalSnapshot | RemoteSnapshot = LocalSnapshot(id="project", base_path=tmp_path)
+    if case == "delayed":
+        with tarfile.open(tmp_path / "project.tar", "w") as seed:
+            seed.add(note, arcname="note")
+        note.unlink()
+    second_started = asyncio.Event()
+    first_saved = asyncio.Event()
+    reads: list[str] = []
+
+    first_upload = asyncio.Event()
+    edited = asyncio.Event()
+    second_stop = asyncio.Event()
+    second_uploaded = asyncio.Event()
+
+    class DelayedStore(_FakeRemoteSnapshotClient):
+        async def upload(self, snapshot_id: str, data: io.IOBase) -> None:
+            if not first_upload.is_set():
+                first_upload.set()
+                await asyncio.wait_for(edited.wait(), timeout=5)
+                # If both stops entered, publish the older capture last.
+                if second_stop.is_set():
+                    await asyncio.wait_for(second_uploaded.wait(), timeout=5)
+                await super().upload(snapshot_id, data)
+            else:
+                await super().upload(snapshot_id, data)
+                second_uploaded.set()
+
+    def observe(event: SandboxSessionEvent, session: BaseSandboxSession) -> None:
+        if event.op == "stop" and event.phase == "start":
+            second_stop.set()
+
+    store = DelayedStore()
+    dependencies = Dependencies().bind_value("store", store)
+    if case == "overlapping":
+        snapshot = RemoteSnapshot(id="project", client_dependency_key="store")
+
+    @tool(needs_approval=True)
+    def read() -> str:
+        reads.append(note.read_text())
+        return reads[-1]
+
+    # Order the two real saves without depending on which runner starts first.
+    class SiblingClient(UnixLocalSandboxClient):
+        async def create(self, **kwargs: Any) -> SandboxSession:
+            if self is first and not second_pauses:
+                await asyncio.wait_for(second_started.wait(), timeout=5)
+            if self is second and delayed:
+                await asyncio.wait_for(first_saved.wait(), timeout=5)
+            session = await super().create(**kwargs)
+
+            async def before_save() -> None:
+                if delayed:
+                    if self is first:
+                        assert note.read_text() == "initial"
+                        note.write_text("later edit")
+                    return
+                if self is first:
+                    await asyncio.wait_for(second_started.wait(), timeout=5)
+                else:
+                    second_started.set()
+                    ready = first_upload if case == "overlapping" else first_saved
+                    await asyncio.wait_for(ready.wait(), timeout=5)
+                    note.write_text("later edit")
+                    edited.set()
+
+            session.register_pre_stop_hook(before_save)
+            return session
+
+        async def delete(self, session: SandboxSession) -> SandboxSession:
+            result = await super().delete(session)
+            if self is first:
+                first_saved.set()
+            return result
+
+    first = SiblingClient(inherit_host_environment=False, dependencies=dependencies)
+    second = SiblingClient(
+        inherit_host_environment=False,
+        dependencies=dependencies,
+        instrumentation=Instrumentation(sinks=[CallbackSink(observe)]),
+    )
+    workers = [
+        SandboxAgent(
+            name=name,
+            default_manifest=manifest,
+            tools=[read],
+            model=ScriptedModel(
+                [[get_function_tool_call("read", "{}", call_id=name)]]
+                if client is first or second_pauses
+                else [[assistant_message("done")]]
+            ),
+            tool_use_behavior="stop_on_first_tool",
+        ).as_tool(
+            name,
+            "Read.",
+            failure_error_function=None,
+            run_config=RunConfig(
+                sandbox=SandboxRunConfig(client=client, snapshot=snapshot), tracing_disabled=True
+            ),
+        )
+        for name, client in (("first", first), ("second", second))
+    ]
+    parent = SandboxAgent(
+        name="parent",
+        tools=workers,
+        model=ScriptedModel(
+            [
+                [
+                    get_function_tool_call(
+                        worker.name, '{"input":"go"}', call_id=f"ask_{worker.name}"
+                    )
+                    for worker in workers
+                ]
+            ]
+        ),
+        tool_use_behavior="stop_on_first_tool",
+    )
+    owner = UnixLocalSandboxClient(inherit_host_environment=False, dependencies=dependencies)
+    session = await owner.create(snapshot=snapshot)
+    config = RunConfig(sandbox=SandboxRunConfig(session=session), tracing_disabled=True)
+    try:
+        pause = await Runner.run(parent, "go", run_config=config)
+        assert note.read_text() == "later edit"
+        state = await RunState.from_string(parent, pause.to_state().to_string())
+        approvals = {item.agent.name: item for item in state.get_interruptions()}
+        pending = ["second"] if second_pauses else []
+        assert set(approvals) == {"first", *pending}
+        state.approve(approvals["first"])
+        resumed = await Runner.run(parent, state, run_config=config)
+        assert reads == ["later edit"]
+        assert [item.agent.name for item in resumed.interruptions] == pending
+        assert note.read_text() == "later edit"
+        if case == "overlapping":
+            assert len(store._stored) == 1
+            assert "project" not in store._stored
+        else:
+            assert len(list(tmp_path.glob("*.tar"))) == (2 if case == "delayed" else 1)
+        assert session.state.snapshot == snapshot
+    finally:
+        second_started.set()
+        first_saved.set()
+        edited.set()
+        first_upload.set()
+        second_uploaded.set()
+        await session.aclose()
+        await owner.delete(session)

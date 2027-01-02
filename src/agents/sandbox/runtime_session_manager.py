@@ -201,6 +201,15 @@ def _same_workspace(left: str, right: str) -> bool:
         return Path(left).resolve() == Path(right).resolve()
 
 
+@dataclass
+class _SharedWorkspace:
+    """Coordinate one UnixLocal root and snapshot within a delegated run."""
+
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    started: bool = False
+    fork: SnapshotBase | None = None
+
+
 class _SandboxSessionResources:
     def __init__(
         self,
@@ -216,6 +225,7 @@ class _SandboxSessionResources:
         self._owns_session = owns_session
         self._fresh_named = fresh_named
         self._resume_parents = resume_parents
+        self.workspace: _SharedWorkspace | None = None
         self._cleanup_lock = asyncio.Lock()
         self._cleaned = False
         self._started = False
@@ -285,15 +295,23 @@ class _SandboxSessionResources:
             await session.dependencies._prime_cached_binding(snapshot.client_dependency_key)
             _WorkspaceArchive.live(session).check_resume(self._resume_parents)
             _raise_if_stopped()
-        inner._joining_live_workspace = joining_live_workspace
+        if self.workspace is not None and self.workspace.started:
+            inner._workspace_join = "initialized"
+        elif joining_live_workspace:
+            inner._workspace_join = "live"
         try:
             await session.start()
         finally:
-            inner._joining_live_workspace = False
+            inner._workspace_join = None
         self._started = True
 
     @redact_mount_error_data
-    async def cleanup(self, *, save: bool = True) -> None:
+    async def cleanup(
+        self,
+        *,
+        save: bool = True,
+        needs_existing_fork: bool = False,
+    ) -> None:
         if not self._owns_session:
             return
         async with self._cleanup_lock:
@@ -312,8 +330,17 @@ class _SandboxSessionResources:
                     and not self._session._pre_stop_hooks_failed
                     and not _owner_cancelled()
                 ):
-                    await self._session.stop()
-                    self.stop_completed = True
+                    workspace = self.workspace
+                    # Hooks can wait on a sibling. Serialize capture and publication only.
+                    async with workspace.lock if workspace is not None else nullcontext():
+                        if _owner_cancelled():
+                            return
+                        if needs_existing_fork:
+                            if workspace is None or workspace.fork is None:
+                                return
+                            self.state.snapshot = workspace.fork
+                        await self._session.stop()
+                        self.stop_completed = True
 
             async def attempt(close: Callable[[], Awaitable[object]]) -> None:
                 nonlocal cleanup_error
@@ -371,9 +398,6 @@ class _WorkspaceArchive:
     store: object | None
     shared_root: str | None
     session: BaseSandboxSession | None
-    shared_forks: dict[tuple[str, SnapshotBase], SnapshotBase] = field(
-        default_factory=dict, compare=False
-    )
 
     @classmethod
     def capture(
@@ -442,11 +466,17 @@ class _WorkspaceArchive:
         return False
 
 
+@dataclass(frozen=True)
+class _NestedWorkspaces:
+    archives: tuple[_WorkspaceArchive, ...]
+    shared: dict[tuple[str, SnapshotBase], _SharedWorkspace]
+
+
 _active_manager: ContextVar[SandboxRuntimeSessionManager[Any] | None] = ContextVar(
     "_active_sandbox_manager", default=None
 )
-_parent_archives: ContextVar[tuple[_WorkspaceArchive, ...]] = ContextVar(
-    "_parent_archives", default=()
+_nested_workspaces: ContextVar[_NestedWorkspaces | None] = ContextVar(
+    "_nested_workspaces", default=None
 )
 
 
@@ -454,11 +484,15 @@ _parent_archives: ContextVar[tuple[_WorkspaceArchive, ...]] = ContextVar(
 def _agent_tool_archives() -> Iterator[None]:
     manager = _active_manager.get()
     # Capture before delegation. The child may outlive its parent's cleanup.
-    token = _parent_archives.set(tuple(manager._archives()) if manager is not None else ())
+    token = _nested_workspaces.set(
+        _NestedWorkspaces(tuple(manager._archives()), manager._shared_workspaces)
+        if manager is not None
+        else None
+    )
     try:
         yield
     finally:
-        _parent_archives.reset(token)
+        _nested_workspaces.reset(token)
 
 
 class SandboxRuntimeSessionManager(Generic[TContext]):
@@ -469,7 +503,9 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
         sandbox_config: SandboxRunConfig | None,
         run_state: RunState[TContext] | None,
     ) -> None:
-        self._parents = _parent_archives.get()
+        nested = _nested_workspaces.get()
+        self._parents = nested.archives if nested is not None else ()
+        self._shared_workspaces = nested.shared if nested is not None else {}
         self._sandbox_config = sandbox_config
         self._run_state = run_state
         resume_identity_root = starting_agent
@@ -588,7 +624,15 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                 ):
                     joining = True
                     break
-        await resources.ensure_started(joining_live_workspace=joining)
+        if shared is not None and self._parents:
+            workspace = self._shared_workspaces.setdefault(shared, _SharedWorkspace())
+            resources.workspace = workspace
+            # A custom root survives session deletion. Only the first participant restores it.
+            async with workspace.lock:
+                await resources.ensure_started(joining_live_workspace=joining)
+                workspace.started = True
+        else:
+            await resources.ensure_started(joining_live_workspace=joining)
         self._current_agent_id = agent_id
         return resources.session
 
@@ -626,11 +670,11 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
     @contextmanager
     def agent_tool_scope(self) -> Iterator[None]:
         active = _active_manager.set(self)
-        parents = _parent_archives.set(())
+        parents = _nested_workspaces.set(None)
         try:
             yield
         finally:
-            _parent_archives.reset(parents)
+            _nested_workspaces.reset(parents)
             _active_manager.reset(active)
 
     def _archives(self) -> Iterator[_WorkspaceArchive]:
@@ -773,28 +817,24 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                             seed = resources.snapshot_for_save
                             if seed is None:
                                 continue
-                            conflict = None
+                            conflict = False
                             if self._parents:
                                 archive = _WorkspaceArchive.live(resources.session)
-                                conflict = next(
-                                    (
-                                        parent
-                                        for parent in self._parents
-                                        if archive.conflicts(parent)
-                                    ),
-                                    None,
+                                conflict = any(
+                                    archive.conflicts(parent) for parent in self._parents
                                 )
-                            if conflict is None and not (failed and resources.protected_seed):
+                            if not conflict and not (failed and resources.protected_seed):
                                 continue
                             protected.add(resources)
                             if not recoverable:
                                 continue
                             if seed not in forks:
                                 fork = seed.model_copy(update={"id": str(uuid.uuid4())})
-                                shared = resources.shared_workspace
-                                if conflict is not None and shared is not None:
-                                    # Descendants inherit this reservation across runner boundaries.
-                                    fork = conflict.shared_forks.setdefault(shared, fork)
+                                workspace = resources.workspace
+                                if conflict and workspace is not None:
+                                    if workspace.fork is None:
+                                        workspace.fork = fork
+                                    fork = workspace.fork
                                 forks[seed] = fork
                             resources.state.snapshot = forks[seed]
                         if forks:
@@ -805,8 +845,10 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                 save = cleanup_error is None
                 for resources in list(self._resources_by_agent.values()):
                     try:
+                        needs_existing_fork = resources in protected and not recoverable
                         await resources.cleanup(
-                            save=save and (recoverable or resources not in protected)
+                            save=save and not (failed and needs_existing_fork),
+                            needs_existing_fork=needs_existing_fork,
                         )
                     except Exception as exc:
                         # Release errors cannot undo a successful stop or mask a later save failure.
