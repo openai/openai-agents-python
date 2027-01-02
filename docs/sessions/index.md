@@ -167,6 +167,12 @@ result = await Runner.run(
 
 ## Memory operations
 
+!!! warning "Wait for runs to finish before editing history"
+
+    The runner can save items in several batches during a run. If you call `clear_session()` after the runner saves the user's message, the runner can still append the answer to the empty history. If `pop_item()` removes a tool result, the corresponding tool call can remain in the history without its result.
+
+    Coordinate runs and edits across all requests and workers that share the same session. For a streamed run, consume `result.stream_events()` to the end. If a run pauses for approval, wait for the resumed run to finish before editing the history.
+
 ### Basic operations
 
 Sessions support several operations for managing conversation history:
