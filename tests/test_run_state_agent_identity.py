@@ -8,17 +8,22 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 import pytest
+from openai.types.responses.response_output_item import McpListTools
 from openai.types.shared.reasoning import Reasoning
 
 from agents import (
     Agent,
+    ApplyPatchTool,
     Handoff,
     HandoffInputData,
     ModelSettings,
+    ProgrammaticToolCallingTool,
     RunConfig,
     RunContextWrapper,
     RunHooks,
     Runner,
+    RunResult,
+    RunResultStreaming,
     RunState,
     UserError,
     handoff,
@@ -33,13 +38,16 @@ from agents.extensions.handoff_filters import remove_all_tools
 from agents.guardrail import GuardrailFunctionOutput, OutputGuardrail, OutputGuardrailResult
 from agents.items import HandoffCallItem, HandoffOutputItem, ModelResponse, ToolCallItem
 from agents.models import get_default_model_settings
+from agents.models.fake_id import FAKE_RESPONSES_ID
 from agents.sandbox import Manifest, SandboxAgent
 from agents.sandbox.capabilities.capability import Capability
-from agents.testing import ScriptedModel, scripted_sandbox_session
+from agents.testing import ModelStep, ScriptedModel, assistant_message, scripted_sandbox_session
 from agents.tool import function_tool
 
+from .model_test_helpers import get_exact_output_stream_step, get_response_obj
 from .test_responses import get_function_tool_call, get_handoff_tool_call, get_text_message
 from .utils.factories import make_run_state as make_state
+from .utils.hitl import RecordingEditor
 
 
 class _IdentityCapability(Capability):
@@ -265,6 +273,233 @@ class TestRunState:
         assert calls == [selected]
         assert result.last_agent is owner
         assert result.final_output == "done"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["direct", "return", "ambiguous"])
+    async def test_resume_completed_fixed_handoff_across_default_change(
+        self, monkeypatch: pytest.MonkeyPatch, case: str
+    ) -> None:
+        from .test_programmatic_tool_calling import _program, _program_output
+
+        calls: list[str] = []
+        editor = RecordingEditor()
+
+        @tool(allowed_callers=["programmatic"])
+        def lookup_inventory(sku: str) -> str:
+            return "available"
+
+        def copy_items(data: HandoffInputData) -> HandoffInputData:
+            return data.clone(new_items=copy.deepcopy(data.new_items))
+
+        def graph() -> tuple[Agent[Any], Agent[Any], Agent[Any]]:
+            a = _status_desk(calls, "a", get_default_model_settings())
+            b = _status_desk(
+                calls, "b", ModelSettings(reasoning=Reasoning(effort="low"), verbosity="low")
+            )
+            root = Agent(
+                name="root",
+                handoffs=[
+                    handoff(a, tool_name_override="pick_a"),
+                    handoff(b, tool_name_override="pick_b"),
+                ],
+            )
+            if case == "return":
+                for desk in (a, b):
+                    desk.tools.extend(
+                        [
+                            ProgrammaticToolCallingTool(),
+                            lookup_inventory,
+                            ApplyPatchTool(editor=editor),
+                        ]
+                    )
+                    desk.handoffs = [
+                        handoff(root, tool_name_override="back", input_filter=copy_items),
+                        handoff(root, tool_name_override="other"),
+                    ]
+            if case == "ambiguous":
+                # The checkpoint does not record which conditional route was enabled.
+                root.handoffs.append(
+                    handoff(b, tool_name_override="pick_a", is_enabled=lambda ctx, agent: False)
+                )
+            return root, a, b
+
+        # Match the dictionary settings and saved ordinal from the v0.30.0 writer.
+        monkeypatch.setenv("OPENAI_DEFAULT_MODEL", "gpt-5.6-luna")
+        root, a, b = graph()
+        selected = b if case == "return" else a
+        first = [get_function_tool_call("pick_a", "{}", call_id="pick_a")]
+        if case == "return":
+            # Scripted messages reuse the same item ID across senders.
+            first.insert(0, get_text_message("Forwarding"))
+        steps = [get_exact_output_stream_step(first)]
+        if case == "return":
+            from openai.types.responses import (
+                ResponseCompactionItem,
+                ResponseCompletedEvent,
+                ResponseConfigurationUpdateItem,
+            )
+
+            # The copied turn includes model output, a normalized local call and an ignored handoff.
+            response = get_response_obj(
+                [
+                    get_text_message("Returning"),
+                    get_function_tool_call(
+                        "apply_patch",
+                        json.dumps({"type": "create_file", "path": "test.txt", "diff": "+ok"}),
+                        call_id="patch",
+                    ),
+                    _program(),
+                    _program_output(),
+                    McpListTools(id="list", type="mcp_list_tools", server_label="desk", tools=[]),
+                    get_function_tool_call("back", "{}", call_id="back"),
+                    get_function_tool_call("other", "{}", call_id="other"),
+                ]
+            )
+            # The provider echoes the format outside the client's ordinary output union.
+            summary = ResponseCompactionItem(
+                type="compaction", id="cmp", encrypted_content="summary"
+            )
+            update = ResponseConfigurationUpdateItem.model_validate(
+                {"type": "configuration_update", "id": "cu", "text": {"format": {"type": "text"}}}
+            )
+            response = response.model_copy(update={"output": [summary, update, *response.output]})
+            steps.append(
+                ModelStep.stream(
+                    [
+                        ResponseCompletedEvent(
+                            type="response.completed", response=response, sequence_number=0
+                        )
+                    ]
+                )
+            )
+            steps.append(
+                get_exact_output_stream_step(
+                    [get_function_tool_call("pick_b", "{}", call_id="pick_b")]
+                )
+            )
+        model = ScriptedModel(steps)
+        stream = Runner.run_streamed(
+            root, "start", run_config=RunConfig(model=model, tracing_disabled=True)
+        )
+        async for event in stream.stream_events():
+            if event.type == "agent_updated_stream_event" and event.new_agent is selected:
+                stream.cancel(mode="after_turn")
+        saved = stream.to_state().to_json()
+        assert saved["current_step"] == {"type": "next_step_run_again"}
+        assert saved["current_agent"] == (
+            {"name": "desk"} if case == "return" else {"name": "desk", "identity": "desk#2"}
+        )
+        assert "function_tool_approvals" not in saved["context"]
+
+        monkeypatch.delenv("OPENAI_DEFAULT_MODEL")
+        root, a, b = graph()
+        root.handoffs.reverse()
+        if case == "ambiguous":
+            with pytest.raises(UserError, match="ambiguous handoff destination"):
+                await RunState.from_json(root, saved)
+            return
+
+        restored = await RunState.from_json(root, saved)
+        updated = restored.to_json()
+        selected, other = (b, a) if case == "return" else (a, b)
+        assert updated["current_agent"] == (
+            {"name": "desk", "identity": "desk#2"} if case == "return" else {"name": "desk"}
+        )
+        for history in ("generated_items", "session_items"):
+            assert updated[history][-1]["target_agent"] == updated["current_agent"]
+            if case == "return":
+                # Only A ran between the first and last handoffs.
+                turn = updated[history][3:-2]
+                assert len(turn) == 12
+                assert all(item["agent"] == {"name": "desk"} for item in turn)
+        if case == "return":
+            assert updated["tool_use_tracker"]["desk"] == saved["tool_use_tracker"]["desk#2"]
+            assert "desk#2" not in updated["tool_use_tracker"]
+
+        model = ScriptedModel([[get_text_message("done")]])
+        config = RunConfig(model=model, tracing_disabled=True)
+        result: RunResult | RunResultStreaming
+        if case == "return":
+            result = Runner.run_streamed(root, restored, run_config=config)
+            async for _ in result.stream_events():
+                pass
+        else:
+            result = await Runner.run(root, restored, run_config=config)
+        assert result.last_agent is selected
+        assert result.final_output == "done"
+        assert len(model.calls) == 1
+        assert model.calls[0].model_settings == selected.model_settings != other.model_settings
+        assert not calls
+        edges = [item for item in result.new_items if isinstance(item, HandoffOutputItem)]
+        assert edges[-1].target_agent is selected
+        if case == "return":
+            assert len(editor.operations) == 1
+            assert edges[0].target_agent is a and edges[1].source_agent is a
+            assert all(item.agent is a for item in result.new_items[3:-3])
+
+    @pytest.mark.asyncio
+    async def test_filtered_message_keeps_owner_when_another_desk_uses_placeholder_id(self) -> None:
+        from openai.types.responses import ResponseReasoningItem
+
+        a = Agent(name="desk", model_settings=ModelSettings(temperature=0.1))
+        b = Agent(name="desk", model_settings=ModelSettings(temperature=0.2))
+        root = Agent(
+            name="root",
+            handoffs=[handoff(a, tool_name_override="swap", input_filter=remove_all_tools)],
+        )
+        a.handoffs = [handoff(b, tool_name_override="swap", input_filter=remove_all_tools)]
+        b.handoffs = [handoff(a, tool_name_override="swap", input_filter=remove_all_tools)]
+        model = ScriptedModel(
+            [
+                get_exact_output_stream_step(
+                    [get_function_tool_call("swap", "{}", call_id="first")]
+                ),
+                get_exact_output_stream_step(
+                    [
+                        ResponseReasoningItem(type="reasoning", id="reason", summary=[]),
+                        assistant_message("A", item_id="msg_a"),
+                        get_function_tool_call("swap", "{}", call_id="next"),
+                    ]
+                ),
+                get_exact_output_stream_step(
+                    [
+                        assistant_message("B", item_id=FAKE_RESPONSES_ID),
+                        get_function_tool_call("swap", "{}", call_id="back"),
+                    ]
+                ),
+            ]
+        )
+        stream = Runner.run_streamed(
+            root, "start", run_config=RunConfig(model=model, tracing_disabled=True)
+        )
+        async for event in stream.stream_events():
+            if (
+                event.type == "agent_updated_stream_event"
+                and event.new_agent is a
+                and len(model.calls) == 3
+            ):
+                stream.cancel(mode="after_turn")
+
+        saved = stream.to_state().to_json()
+        # Removing the reasoning item also strips A's real message ID.
+        assert [item["raw_item"]["id"] for item in saved["generated_items"]] == [
+            FAKE_RESPONSES_ID
+        ] * 2
+        restored = await RunState.from_json(root, saved)
+        updated = restored.to_json()
+        for history in ("generated_items", "session_items"):
+            assert [item["agent"] for item in updated[history]] == [
+                item["agent"] for item in saved[history]
+            ]
+        result = await Runner.run(
+            root,
+            restored,
+            run_config=RunConfig(
+                model=ScriptedModel([[get_text_message("done")]]), tracing_disabled=True
+            ),
+        )
+        first, second, final = result.new_items
+        assert first.agent is a and second.agent is b and final.agent is a
 
     @pytest.mark.asyncio
     async def test_nested_approval_uses_restored_handoff_owner(
