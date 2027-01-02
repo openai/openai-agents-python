@@ -773,7 +773,7 @@ def _restore_handoff_identities(
     saved: Mapping[str, Any],
     groups: list[set[int]],
 ) -> tuple[dict[str, str], _HandoffPath | None] | None:
-    """Resolve saved handoff and approval owners and translate tracker keys to the live graph."""
+    """Resolve saved owners and translate tracker and sandbox keys to the live graph."""
 
     def saved_key(ref: Any) -> str:
         return ref if isinstance(ref, str) else ref.get("identity", ref["name"])
@@ -786,7 +786,11 @@ def _restore_handoff_identities(
     candidates: dict[str, set[int]] = {}
     live = {id(agent): key for key, agent in agents.items()}
     # Earlier visits must keep their owners when a later interruption is saved again.
-    owners = set(tracker) | decisions.keys() | {current}
+    sandbox = saved.get("sandbox") or {}
+    session_keys = set(sandbox.get("sessions_by_agent") or {})
+    if isinstance(sandbox_key := sandbox.get("current_agent_key"), str):
+        session_keys.add(sandbox_key)
+    owners = set(tracker) | decisions.keys() | {current} | session_keys
     for peers in groups:
         keys = {live[peer] for peer in peers}
         candidates.update((key, peers.copy()) for key in keys & owners)
@@ -815,7 +819,7 @@ def _restore_handoff_identities(
     for saved_owner, choices in candidates.items():
         if saved_owner == current:
             choices.intersection_update({id(destination)})
-        elif saved_owner in tracker:
+        elif saved_owner in tracker or saved_owner in session_keys:
             choices.intersection_update(visited)
         # A shared wrapper can retain decisions for agents absent from this run.
         # Only exclude owners whose configured tools are known without discovery.

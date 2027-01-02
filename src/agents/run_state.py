@@ -5450,6 +5450,8 @@ async def _build_run_state_from_json(
         raise validation_error_factory("Restore the original pinned skill catalog.", UserError)
     agent_map = _build_agent_map(initial_agent)
     tracker = state_json.get("tool_use_tracker", {})
+    sandbox_data = state_json.get("sandbox")
+    sandbox = dict(sandbox_data) if isinstance(sandbox_data, Mapping) else None
     current_step_data = state_json.get("current_step")
     handoff_path: _HandoffPath | None = None
     model_groups = _model_order_groups(groups)
@@ -5466,9 +5468,16 @@ async def _build_run_state_from_json(
         if restored_owners is None:
             raise validation_error_factory(_AMBIGUOUS_HANDOFF_DESTINATION, UserError)
         renamed, handoff_path = restored_owners
-        # The runner hydrates this snapshot using the live graph on the next run.
+        # The tracker and sandbox manager both look up saved state by live graph keys.
         if renamed:
             tracker = {renamed.get(key, key): tools for key, tools in tracker.items()}
+            if sandbox is not None:
+                if isinstance(key := sandbox.get("current_agent_key"), str):
+                    sandbox["current_agent_key"] = renamed.get(key, key)
+                if isinstance(sessions := sandbox.get("sessions_by_agent"), Mapping):
+                    sandbox["sessions_by_agent"] = {
+                        renamed.get(key, key): entry for key, entry in sessions.items()
+                    }
 
     required_policies = state_json.get("mcp_approval_agents", [])
     if not isinstance(required_policies, list) or any(
@@ -6157,8 +6166,7 @@ async def _build_run_state_from_json(
         state._trace_state = TraceState.from_json(trace_data)
     else:
         state._trace_state = None
-    sandbox_data = state_json.get("sandbox")
-    state._sandbox = dict(sandbox_data) if isinstance(sandbox_data, Mapping) else None
+    state._sandbox = sandbox
 
     _validate_completed_tool_invocations(
         state,
