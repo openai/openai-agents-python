@@ -13,7 +13,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, Generic, cast
+from typing import Any, Generic, Literal, cast
 
 from .._run_state_agent_identity import (
     _allocate_unique_agent_identity,
@@ -201,6 +201,14 @@ def _same_workspace(left: str, right: str) -> bool:
         return Path(left).resolve() == Path(right).resolve()
 
 
+def _shared_root(payload: dict[str, object]) -> str | None:
+    if payload.get("type") == "unix_local" and payload.get("workspace_root_owned") is False:
+        manifest = payload.get("manifest")
+        if isinstance(manifest, dict) and isinstance(root := manifest.get("root"), str):
+            return root
+    return None
+
+
 @dataclass
 class _SharedWorkspace:
     """Coordinate one UnixLocal root and snapshot within a delegated run."""
@@ -217,13 +225,13 @@ class _SandboxSessionResources:
         session: BaseSandboxSession,
         client: BaseSandboxClient[Any] | None,
         owns_session: bool,
-        fresh_named: bool = False,
+        named_snapshot: Literal["fresh", "checkpoint"] | None = None,
         resume_parents: tuple[_WorkspaceArchive, ...] = (),
     ) -> None:
         self._session = session
         self._client = client
         self._owns_session = owns_session
-        self._fresh_named = fresh_named
+        self._named_snapshot = named_snapshot
         self._resume_parents = resume_parents
         self.workspace: _SharedWorkspace | None = None
         self._cleanup_lock = asyncio.Lock()
@@ -256,7 +264,10 @@ class _SandboxSessionResources:
     def protected_seed(self) -> SnapshotBase | None:
         session = self._session
         inner = session._inner if isinstance(session, SandboxSession) else session
-        if self._fresh_named and inner._started_from_snapshot:
+        # A checkpoint owns its archive even when a provider reconnects without hydration.
+        if self._named_snapshot == "checkpoint" or (
+            self._named_snapshot == "fresh" and inner._started_from_snapshot
+        ):
             return self.snapshot_for_save
         return None
 
@@ -470,6 +481,7 @@ class _WorkspaceArchive:
 class _NestedWorkspaces:
     archives: tuple[_WorkspaceArchive, ...]
     shared: dict[tuple[str, SnapshotBase], _SharedWorkspace]
+    peers: tuple[RunState[Any], ...]
 
 
 _active_manager: ContextVar[SandboxRuntimeSessionManager[Any] | None] = ContextVar(
@@ -485,7 +497,9 @@ def _agent_tool_archives() -> Iterator[None]:
     manager = _active_manager.get()
     # Capture before delegation. The child may outlive its parent's cleanup.
     token = _nested_workspaces.set(
-        _NestedWorkspaces(tuple(manager._archives()), manager._shared_workspaces)
+        _NestedWorkspaces(
+            tuple(manager._archives()), manager._shared_workspaces, manager._pending_peers()
+        )
         if manager is not None
         else None
     )
@@ -505,6 +519,9 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
     ) -> None:
         nested = _nested_workspaces.get()
         self._parents = nested.archives if nested is not None else ()
+        self._peers = (
+            tuple(peer for peer in nested.peers if peer is not run_state) if nested else ()
+        )
         self._shared_workspaces = nested.shared if nested is not None else {}
         self._sandbox_config = sandbox_config
         self._run_state = run_state
@@ -695,17 +712,60 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                 continue
             raw = payload.get("snapshot")
             if isinstance(raw, dict) and raw.get("type") in ("local", "remote"):
-                manifest = payload.get("manifest")
-                root = (
-                    manifest.get("root")
-                    if isinstance(manifest, dict)
-                    and payload.get("type") == "unix_local"
-                    and payload.get("workspace_root_owned") is False
-                    else None
-                )
                 yield _WorkspaceArchive.capture(
-                    SnapshotBase.parse(raw), config.client._dependencies, root
+                    SnapshotBase.parse(raw), config.client._dependencies, _shared_root(payload)
                 )
+
+    def _pending_peers(self) -> tuple[RunState[Any], ...]:
+        if self._run_state is None:
+            return self._peers
+        return (*self._peers, *self._run_state._child_checkpoints(active_only=True))
+
+    def _nested_run_uses_seed(self) -> bool:
+        pending = list(self._pending_peers())
+        if not pending and not self._parents:
+            return False
+        seeds = [
+            _WorkspaceArchive.live(resource.session)
+            for resource in self._resources_by_agent.values()
+            if resource.protected_seed is not None
+        ]
+        if not seeds:
+            return False
+        if any(
+            seed.shared_root is not None
+            and seed.shared_root == parent.shared_root
+            and seed.snapshot == parent.snapshot
+            for seed in seeds
+            for parent in self._parents
+        ):
+            return True
+        while pending:
+            child = pending.pop()
+            pending.extend(child._child_checkpoints(active_only=True))
+            sandbox = child._sandbox
+            if not sandbox:
+                continue
+            entries = sandbox.get("sessions_by_agent")
+            sessions = list(entries.values()) if isinstance(entries, dict) else []
+            sessions.append(sandbox.get("session_state"))
+            for entry in sessions:
+                payload = self._session_payload_from_entry(entry)
+                raw = payload.get("snapshot") if payload is not None else None
+                if not isinstance(raw, dict) or raw.get("type") not in ("local", "remote"):
+                    continue
+                snapshot = SnapshotBase.parse(raw)
+                archive = _WorkspaceArchive.capture(snapshot, None, None)
+                for seed in seeds:
+                    # Child bindings may resolve to the same store under a different key.
+                    if isinstance(snapshot, RemoteSnapshot) and isinstance(
+                        seed.snapshot, RemoteSnapshot
+                    ):
+                        if snapshot.id == seed.snapshot.id:
+                            return True
+                    elif archive.conflicts(seed) or seed.conflicts(archive):
+                        return True
+        return False
 
     def _check_snapshot_destinations(self) -> None:
         snapshots = {
@@ -774,14 +834,7 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             raw = payload.get("snapshot")
             if isinstance(raw, dict) and raw.get("type") in writer_types:
                 snapshot = SnapshotBase.parse(raw)
-                manifest = payload.get("manifest")
-                root = manifest.get("root") if isinstance(manifest, dict) else None
-                if (
-                    payload.get("type") == "unix_local"
-                    and payload.get("workspace_root_owned") is False
-                    and isinstance(root, str)
-                    and (root, snapshot) in shared
-                ):
+                if (_shared_root(payload), snapshot) in shared:
                     continue
                 register(snapshot, writing=False)
 
@@ -808,11 +861,33 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             try:
                 # Validate the whole save before the first stop, but always release every session.
                 protected: set[_SandboxSessionResources] = set()
+                incoming: dict[str, object] | None = None
+                shared_forks: dict[tuple[str, SnapshotBase], _SandboxSessionResources] = {}
                 try:
                     self._check_snapshot_destinations()
+                    # Moving one nested participant alone could hide a collision or
+                    # let a paused peer restore stale files over the shared workspace.
+                    if (
+                        failed
+                        and recoverable
+                        and self._run_state is not None
+                        and self._run_state._sandbox is not None
+                        and self._nested_run_uses_seed()
+                    ):
+                        incoming = copy.deepcopy(self._run_state._sandbox)
+                        # The failed attempt may have advanced beyond these saved files.
+                        self._run_state._terminal_unrecoverable = True
+                        recoverable = False
                     if failed or self._parents:
                         # Only sessions sharing one UnixLocal workspace can share a destination.
                         forks: dict[SnapshotBase, SnapshotBase] = {}
+                        shared_seeds = {
+                            r.shared_workspace
+                            for r in self._resources_by_agent.values()
+                            if failed
+                            and r.protected_seed is not None
+                            and r.shared_workspace is not None
+                        }
                         for resources in self._resources_by_agent.values():
                             seed = resources.snapshot_for_save
                             if seed is None:
@@ -823,7 +898,13 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                                 conflict = any(
                                     archive.conflicts(parent) for parent in self._parents
                                 )
-                            if not conflict and not (failed and resources.protected_seed):
+                            if not conflict and not (
+                                failed
+                                and (
+                                    resources.protected_seed
+                                    or resources.shared_workspace in shared_seeds
+                                )
+                            ):
                                 continue
                             protected.add(resources)
                             if not recoverable:
@@ -836,6 +917,8 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                                         workspace.fork = fork
                                     fork = workspace.fork
                                 forks[seed] = fork
+                            if (shared := resources.shared_workspace) is not None:
+                                shared_forks[shared] = resources
                             resources.state.snapshot = forks[seed]
                         if forks:
                             self._check_snapshot_destinations()
@@ -867,10 +950,40 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                         logger, "Failed to release sandbox resources after stop", release_error
                     )
                 if protected and not recoverable:
-                    return None
+                    return incoming
                 if any(not resource.stop_completed for resource in protected):
                     raise UserError("The recovery workspace could not be saved.")
-                return self.serialize_resume_state()
+                if protected:
+                    # Failed handoff preparation may hide the current session or leave an
+                    # unfinished acquisition. Publish completed saves and retain idle entries.
+                    self._resources_by_agent = {
+                        key: resource
+                        for key, resource in self._resources_by_agent.items()
+                        if resource.stop_completed and (resource._started or resource in protected)
+                    }
+                    if self._current_agent_id not in self._resources_by_agent:
+                        self._current_agent_id = next(reversed(self._resources_by_agent))
+                saved = self.serialize_resume_state()
+                # Idle participants still refer to the incoming archive in the copied entries.
+                if (
+                    shared_forks
+                    and saved
+                    and isinstance(entries := saved.get("sessions_by_agent"), dict)
+                ):
+                    for entry in entries.values():
+                        payload = self._session_payload_from_entry(entry)
+                        if payload is None or (root := _shared_root(payload)) is None:
+                            continue
+                        raw = payload.get("snapshot")
+                        if isinstance(raw, dict) and raw.get("type") in ("local", "remote"):
+                            peer = shared_forks.get((root, SnapshotBase.parse(raw)))
+                            if peer is not None:
+                                raw["id"] = peer.state.snapshot.id
+                                payload["snapshot_fingerprint"] = peer.state.snapshot_fingerprint
+                                payload["snapshot_fingerprint_version"] = (
+                                    peer.state.snapshot_fingerprint_version
+                                )
+                return saved
             finally:
                 self._resources_by_agent.clear()
                 self._current_agent_id = None
@@ -948,6 +1061,13 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                 if _supports_trace_spans()
                 else nullcontext(None)
             )
+            # Built-in specs use the session ID. Named archives and recovery copies
+            # keep their own ID even when the caller resumes without a snapshot config.
+            named_snapshot = (
+                resume_from_run_state
+                and isinstance(explicit_state.snapshot, (LocalSnapshot, RemoteSnapshot))
+                and explicit_state.snapshot.id != str(explicit_state.session_id)
+            )
             with span_cm:
                 resumed_session = await client.resume(explicit_state)
             self._configure_session(
@@ -958,6 +1078,7 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             return _SandboxSessionResources(
                 session=resumed_session,
                 resume_parents=self._parents if resume_from_run_state else (),
+                named_snapshot="checkpoint" if named_snapshot else None,
                 client=client,
                 owns_session=True,
             )
@@ -974,8 +1095,8 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                 run_as_user=run_as_user,
             )
 
-        fresh_named = isinstance(sandbox_config.snapshot, (LocalSnapshot, RemoteSnapshot))
-        if fresh_named and client.backend_id == "unix_local" and effective_manifest is not None:
+        named_snapshot = isinstance(sandbox_config.snapshot, (LocalSnapshot, RemoteSnapshot))
+        if named_snapshot and client.backend_id == "unix_local" and effective_manifest is not None:
             # A new participant must not restore a different archive over a resumed workspace.
             for parent in self._parents:
                 if parent.shared_root is not None and isinstance(
@@ -989,26 +1110,13 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                     )
             for entry in self._legacy_session_entries().values():
                 payload = self._session_payload_from_entry(entry)
-                if (
-                    payload is None
-                    or payload.get("type") != "unix_local"
-                    or payload.get("workspace_root_owned") is not False
-                ):
+                if payload is None or (root := _shared_root(payload)) is None:
                     continue
-                manifest = payload.get("manifest")
                 raw = payload.get("snapshot")
-                if (
-                    isinstance(manifest, dict)
-                    and isinstance(root := manifest.get("root"), str)
-                    and isinstance(raw, dict)
-                    and raw.get("type") in ("local", "remote")
-                ):
-                    if not await _joins_workspace(
+                if isinstance(raw, dict) and raw.get("type") in ("local", "remote"):
+                    await _joins_workspace(
                         effective_manifest.root, sandbox_config.snapshot, root, raw
-                    ):
-                        continue
-                    # The session is new, but this workspace already belongs to the checkpoint.
-                    fresh_named = False
+                    )
 
         options = sandbox_config.options
         if options is None and not client.supports_default_options:
@@ -1040,7 +1148,7 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             session=session,
             client=client,
             owns_session=True,
-            fresh_named=fresh_named,
+            named_snapshot="fresh" if named_snapshot else None,
         )
 
     def _resolve_concurrency_limits(self) -> SandboxConcurrencyLimits:

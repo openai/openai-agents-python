@@ -255,9 +255,21 @@ class SandboxRunConfig:
     snapshot: SnapshotSpec | SnapshotBase | None = None
     """Optional sandbox snapshot used for fresh session creation.
 
-    Failed runs restoring a named archive may save a full copy under a new ID in the sandbox state.
+    A recoverable failure with a named archive can save a full workspace under a new ID.
 
-    Copies remain after resume. Manage quotas and delete copies once no checkpoint needs them.
+    Each failed `RunState` retry can add another copy.
+
+    Remote stores receive a full upload. Copies remain after a successful resume.
+
+    Limit retries per user and enforce storage quotas. `archive_limits` does not cap storage.
+
+    Delete copies only when no saved checkpoint needs them.
+
+    Save the incoming `RunState` before retrying a nested approval.
+
+    If another nested run may use the same archive, a failed retry cannot safely save new edits.
+
+    In that case the failed continuation is unrecoverable. The incoming archive is preserved.
     """
 
     concurrency_limits: SandboxConcurrencyLimits = field(default_factory=SandboxConcurrencyLimits)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import json
 import os
 import subprocess
 import tarfile
@@ -1727,9 +1728,9 @@ async def test_sandbox_session_set_dependencies_delegates_to_inner_session() -> 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("remote", [False, True])
-@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("retry", [None, "run", "stream"])
 async def test_failed_fresh_edit_preserves_seed(
-    tmp_path: Path, remote: bool, streamed: bool
+    tmp_path: Path, remote: bool, retry: str | None
 ) -> None:
     from agents.exceptions import ModelTimeoutError
 
@@ -1771,9 +1772,13 @@ async def test_failed_fresh_edit_preserves_seed(
     agent = SandboxAgent(name="worker", model=model, tools=[edit])
     await Runner.run(agent, "seed", run_config=config)
 
-    def archive() -> bytes:
-        return store._stored["project"] if remote else (tmp_path / "project.tar").read_bytes()
+    def archive(key: str = "project") -> bytes:
+        return store._stored[key] if remote else (tmp_path / f"{key}.tar").read_bytes()
 
+    def snapshot_id(saved: str) -> str:
+        return str(json.loads(saved)["sandbox"]["session_state"]["snapshot"]["id"])
+
+    streamed = retry is not None
     original = archive()
     with pytest.raises(ModelTimeoutError):
         if streamed:
@@ -1785,12 +1790,37 @@ async def test_failed_fresh_edit_preserves_seed(
     assert archive() == original
     assert not roots[-1].exists()
     if streamed:
-        state = await RunState.from_string(agent, failed.to_state().to_string())
-        model.enqueue([assistant_message("recovered")])
-        recovered = await Runner.run(agent, state, run_config=config)
-        assert recovered.final_output == "recovered"
-        assert restored[-1] == b"originaledited"
+        incoming = failed.to_state().to_string()
+        checkpoint = snapshot_id(incoming)
+        previous = archive(checkpoint)
+        state = await RunState.from_string(agent, incoming)
+        resume_config = RunConfig(sandbox=SandboxRunConfig(client=client), tracing_disabled=True)
+        model.extend(
+            [
+                [get_function_tool_call("edit", "{}", call_id="retry")],
+                ModelStep.raise_error(ModelTimeoutError(1)),
+            ]
+        )
+        with pytest.raises(ModelTimeoutError):
+            if retry == "stream":
+                failed = Runner.run_streamed(agent, state, run_config=resume_config)
+                async for _ in failed.stream_events():
+                    pass
+            else:
+                await Runner.run(agent, state, run_config=resume_config)
         assert archive() == original
+        assert archive(checkpoint) == previous
+        recovery = (failed.to_state() if retry == "stream" else state).to_string()
+        assert snapshot_id(recovery) not in ("project", checkpoint)
+        for saved, expected in [(recovery, b"originaleditededited"), (incoming, b"originaledited")]:
+            state = await RunState.from_string(agent, saved)
+            model.enqueue([assistant_message("recovered")])
+            recovered = await Runner.run(agent, state, run_config=config)
+            assert recovered.final_output == "recovered"
+            assert restored[-1] == expected
+            assert snapshot_id(recovered.to_state().to_string()) == snapshot_id(saved)
+            assert archive(snapshot_id(saved))
+            assert archive() == original
     else:
         assert len(store.uploads if remote else list(tmp_path.glob("*.tar"))) == 1
 
@@ -1804,6 +1834,83 @@ async def test_failed_fresh_edit_preserves_seed(
         member = next(name for name in saved.getnames() if Path(name).name == "note")
         contents = saved.extractfile(member)
         assert contents is not None and contents.read() == b"originaledited"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["automatic-id", "session-state", "reconnected"])
+async def test_failed_resume_snapshot_destination(
+    tmp_path: Path, source: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agents.exceptions import ModelTimeoutError
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    note = root / "note"
+    note.write_bytes(b"original")
+
+    @tool(needs_approval=True)
+    def approve() -> str:
+        return "approved"
+
+    @tool
+    def edit() -> str:
+        note.write_bytes(b"edited")
+        return "edited"
+
+    model = ScriptedModel(
+        [
+            [get_function_tool_call("approve", "{}", call_id="approval")],
+            [get_function_tool_call("edit", "{}", call_id="edit")],
+            ModelStep.raise_error(ModelTimeoutError(1)),
+        ]
+    )
+    agent = SandboxAgent(
+        name="worker", model=model, tools=[approve, edit], default_manifest=Manifest(root=str(root))
+    )
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    snapshot = (
+        LocalSnapshot(id="project", base_path=tmp_path)
+        if source != "automatic-id"
+        else LocalSnapshotSpec(base_path=tmp_path)
+    )
+    config = RunConfig(
+        sandbox=SandboxRunConfig(client=client, snapshot=snapshot), tracing_disabled=True
+    )
+    paused = await Runner.run(agent, "go", run_config=config)
+    state = await RunState.from_string(agent, paused.to_state().to_string())
+    state.approve(state.get_interruptions()[0])
+    (archive,) = tmp_path.glob("*.tar")
+    previous = archive.read_bytes()
+    explicit = source == "session-state"
+    if explicit:
+        payload = json.loads(state.to_string())["sandbox"]["session_state"]
+        config = RunConfig(
+            sandbox=SandboxRunConfig(
+                client=client, session_state=client.deserialize_session_state(payload)
+            ),
+            tracing_disabled=True,
+        )
+    incoming = state.to_string()
+    with monkeypatch.context() as patch:
+        if source == "reconnected":
+            # Blaxel skips workspace setup on reconnect. Keep real archive I/O and cold restore.
+            patch.setattr(BaseSandboxSession, "_start_workspace", AsyncMock())
+        with pytest.raises(ModelTimeoutError):
+            await Runner.run(agent, "edit" if explicit else state, run_config=config)
+    if source == "reconnected":
+        assert archive.read_bytes() == previous
+        for saved_state, expected in [(state.to_string(), b"edited"), (incoming, b"original")]:
+            note.unlink()
+            model.enqueue([assistant_message("done")])
+            await Runner.run(
+                agent, await RunState.from_string(agent, saved_state), run_config=config
+            )
+            assert note.read_bytes() == expected
+        return
+    assert list(tmp_path.glob("*.tar")) == [archive]
+    with tarfile.open(archive) as saved:
+        contents = saved.extractfile(next(n for n in saved.getnames() if Path(n).name == "note"))
+        assert contents is not None and contents.read() == b"edited"
 
 
 @pytest.mark.asyncio
@@ -1911,8 +2018,25 @@ async def test_shared_recovery_keeps_live_edits_when_a_participant_joins(
             await Runner.run(router, state, session=history, run_config=config)
         ).final_output == "done"
     else:
+        previous = fork.read_bytes()
         with pytest.raises(UserError, match="shared UnixLocal workspace"):
-            await Runner.run(router, state, session=history, run_config=config)
+            if join == "different":
+                # Scoped runs hide the previous session during handoff preparation.
+                from agents.run_internal.run_cancellation import _run_with_cancellation
+
+                await _run_with_cancellation(
+                    lambda: Runner.run(router, state, session=history, run_config=config)
+                )
+            else:
+                await Runner.run(router, state, session=history, run_config=config)
+        assert fork.read_bytes() == previous
+        sandbox = json.loads(state.to_string())["sandbox"]
+        recovery = sandbox["session_state"]["snapshot"]["id"]
+        assert recovery not in ("project", fork.stem)
+        entries = sandbox["sessions_by_agent"].values()
+        assert len(entries) == 2
+        assert {entry["session_state"]["snapshot"]["id"] for entry in entries} == {recovery}
+        fork = tmp_path / f"{recovery}.tar"
     assert effects == [b"original", b"edited"]
     assert note.read_bytes() == b"published-edit"
     with tarfile.open(fork) as saved:
@@ -1922,7 +2046,9 @@ async def test_shared_recovery_keeps_live_edits_when_a_participant_joins(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["cancel_run", "cancel_stream", "failed_recovery"])
+@pytest.mark.parametrize(
+    "outcome", ["cancel_run", "cancel_stream", "failed_recovery", "retry_quota"]
+)
 async def test_interrupted_fresh_workspace_keeps_existing_archive(
     tmp_path: Path, outcome: str
 ) -> None:
@@ -1947,6 +2073,12 @@ async def test_interrupted_fresh_workspace_keeps_existing_archive(
         async def upload(self, snapshot_id: str, data: io.IOBase) -> None:
             if outcome == "failed_recovery" and snapshot_id != "project":
                 raise OSError("upload failed")
+            if (
+                outcome == "retry_quota"
+                and snapshot_id not in self._stored
+                and len(self._stored) >= 2
+            ):
+                raise OSError("snapshot quota exceeded")
             await super().upload(snapshot_id, data)
 
     store = Store()
@@ -1964,7 +2096,7 @@ async def test_interrupted_fresh_workspace_keeps_existing_archive(
             [assistant_message("seed")],
             [get_function_tool_call("edit", "{}", call_id="edit")],
             ModelStep.raise_error(ValueError("model failed"))
-            if outcome == "failed_recovery"
+            if outcome in ("failed_recovery", "retry_quota")
             else ModelStep.respond(wait_for_cancel),
         ]
     )
@@ -1995,6 +2127,14 @@ async def test_interrupted_fresh_workspace_keeps_existing_archive(
                 async for _ in stream.stream_events():
                     pass
             state = await RunState.from_string(agent, stream.to_state().to_string())
+            if outcome == "retry_quota":
+                previous = dict(store._stored)
+                assert len(previous) == 2
+                model.enqueue(ModelStep.raise_error(ValueError("retry failed")))
+                with pytest.raises(ValueError, match="retry failed"):
+                    await Runner.run(agent, state, run_config=config)
+                assert store._stored == previous
+                state = await RunState.from_string(agent, state.to_string())
             with pytest.raises(UserError, match="unrecoverable"):
                 await Runner.run(agent, state, run_config=config)
     assert store._stored["project"] == original
@@ -2093,7 +2233,9 @@ async def test_delayed_reader_sees_settled_snapshot_outcome(
         ("separate", False),
         ("factory", False),
         ("legacy_factory", False),
+        ("legacy_local", False),
         ("legacy", False),
+        ("legacy", True),
         ("provided", False),
         ("shared", False),
     ],
@@ -2103,7 +2245,7 @@ async def test_nested_approval_restores_independent_workspaces(
 ) -> None:
     roots: dict[str, Path] = {}
     names: dict[str, str] = {}
-    remote = case != "local"
+    remote = case not in ("local", "legacy_local")
     seeds: list[str] = []
 
     def observe(event: SandboxSessionEvent, session: BaseSandboxSession) -> None:
@@ -2224,17 +2366,50 @@ async def test_nested_approval_restores_independent_workspaces(
         if provided is None and case != "legacy_factory":
             assert not any(root.exists() for root in roots.values())
         saved = pause.to_string()
-        if case in ("legacy", "legacy_factory"):
+        if case in ("legacy", "legacy_factory", "legacy_local"):
             # Older checkpoints recorded the parent's ID in both child session entries.
-            saved = saved.replace(store.uploads[0][0], "project")
+            child_id = (
+                store.uploads[0][0]
+                if remote
+                else next(path.stem for path in tmp_path.glob("*.tar") if path.stem != "project")
+            )
+            saved = saved.replace(child_id, "project")
         state = await RunState.from_string(parent, saved)
         (question,) = state.get_interruptions()
         state.approve(question)
-        if case in ("legacy", "legacy_factory"):
+        if case in ("legacy", "legacy_factory", "legacy_local"):
+            from agents.sandbox.capabilities.capability import Capability
+
+            class Unavailable(Capability):
+                def bind(self, session: BaseSandboxSession) -> None:
+                    raise ValueError("binding failed")
+
+            # Preparation can fail before the child has checked the incoming archive.
+            approved = state.to_string()
+            parent.capabilities.append(Unavailable(type="unavailable"))
+            config = RunConfig(sandbox=SandboxRunConfig(client=client), tracing_disabled=True)
+            with pytest.raises(ValueError, match="binding failed"):
+                if streamed:
+                    failed = Runner.run_streamed(parent, state, run_config=config)
+                    async for _ in failed.stream_events():
+                        pass
+                else:
+                    await run(state)
+            parent.capabilities.pop()
+            incoming = (failed.to_state() if streamed else state).to_string()
+            assert json.loads(incoming)["sandbox"] == json.loads(saved)["sandbox"]
+            with pytest.raises(UserError, match="unrecoverable"):
+                await run(await RunState.from_string(parent, incoming))
+            state = await RunState.from_string(parent, approved)
             with pytest.raises(UserError, match="independent nested workspaces"):
                 await run(state)
             assert not reads
-            assert [key for key, _ in store.uploads[2:]] in ([], ["project"])
+            with pytest.raises(UserError):
+                await run(await RunState.from_string(parent, state.to_string()))
+            assert not reads
+            assert not store.uploads[2:]
+            if not remote:
+                assert len(list(tmp_path.glob("*.tar"))) == 2
             if case == "legacy_factory":
                 assert (roots["child"] / "note").read_text() == "child"
             else:
@@ -2496,7 +2671,9 @@ async def test_nested_terminal_child_does_not_leave_untracked_archive(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["both", "terminal", "delayed", "manifest", "overlapping"])
+@pytest.mark.parametrize(
+    "case", ["retry", "both", "terminal", "delayed", "manifest", "overlapping"]
+)
 async def test_nested_siblings_share_fork_across_partial_approval(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -2551,6 +2728,8 @@ async def test_nested_siblings_share_fork_across_partial_approval(
     @tool(needs_approval=True)
     def read() -> str:
         reads.append(note.read_text())
+        if case == "retry" and len(reads) == 1:
+            note.write_text("approved edit")
         return reads[-1]
 
     # Order the two real saves without depending on which runner starts first.
@@ -2592,17 +2771,27 @@ async def test_nested_siblings_share_fork_across_partial_approval(
         dependencies=dependencies,
         instrumentation=Instrumentation(sinks=[CallbackSink(observe)]),
     )
+    retry_model = ScriptedModel(
+        [
+            [get_function_tool_call("read", "{}", call_id="first")],
+            ModelStep.raise_error(ValueError("model failed")),
+        ]
+    )
     workers = [
         SandboxAgent(
             name=name,
             default_manifest=manifest,
             tools=[read],
-            model=ScriptedModel(
+            model=retry_model
+            if case == "retry" and client is first
+            else ScriptedModel(
                 [[get_function_tool_call("read", "{}", call_id=name)]]
                 if client is first or second_pauses
                 else [[assistant_message("done")]]
             ),
-            tool_use_behavior="stop_on_first_tool",
+            tool_use_behavior="run_llm_again"
+            if case == "retry" and client is first
+            else "stop_on_first_tool",
         ).as_tool(
             name,
             "Read.",
@@ -2639,6 +2828,18 @@ async def test_nested_siblings_share_fork_across_partial_approval(
         pending = ["second"] if second_pauses else []
         assert set(approvals) == {"first", *pending}
         state.approve(approvals["first"])
+        if case == "retry":
+            (archive,) = tmp_path.glob("*.tar")
+            previous = archive.read_bytes()
+            with pytest.raises(UserError, match="model failed"):
+                await Runner.run(parent, state, run_config=config)
+            assert archive.read_bytes() == previous
+            assert list(tmp_path.glob("*.tar")) == [archive]
+            with pytest.raises(UserError, match="unrecoverable"):
+                await Runner.run(parent, state, run_config=config)
+            assert reads == ["later edit"]
+            assert note.read_text() == "approved edit"
+            return
         resumed = await Runner.run(parent, state, run_config=config)
         assert reads == ["later edit"]
         assert [item.agent.name for item in resumed.interruptions] == pending
