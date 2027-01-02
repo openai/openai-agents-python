@@ -300,6 +300,7 @@ class BaseSandboxSession(abc.ABC):
     # Cleanup can call stop() after a failed start, even on a previously ready session.
     _workspace_incomplete: bool = False
     _started_from_snapshot: bool = False
+    _joining_live_workspace: bool = False
     _max_manifest_entry_concurrency: int | None = DEFAULT_MAX_MANIFEST_ENTRY_CONCURRENCY
     _max_local_dir_file_concurrency: int | None = DEFAULT_MAX_LOCAL_DIR_FILE_CONCURRENCY
     _archive_limits: SandboxArchiveLimits | None = None
@@ -411,10 +412,11 @@ class BaseSandboxSession(abc.ABC):
         )
         if await self.state.snapshot.restorable(dependencies=self.dependencies):
             self._started_from_snapshot = True
-            can_reuse_workspace = await self._can_reuse_restorable_snapshot_workspace()
-            if can_reuse_workspace:
-                # The preserved workspace already matches the snapshot, so only rebuild ephemeral
-                # manifest state that intentionally was not persisted.
+            if (
+                self._joining_live_workspace
+                or await self._can_reuse_restorable_snapshot_workspace()
+            ):
+                # A live peer may already have edited the restored workspace.
                 self._workspace_incomplete = False
                 await self._reapply_ephemeral_manifest_on_resume()
             else:

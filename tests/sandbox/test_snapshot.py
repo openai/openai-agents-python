@@ -1807,9 +1807,9 @@ async def test_failed_fresh_edit_preserves_seed(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("matching", [False, True])
-async def test_shared_recovery_rejects_a_conflicting_new_participant(
-    tmp_path: Path, matching: bool
+@pytest.mark.parametrize("join", ["matching", "different", "trailing_slash", "symlink"])
+async def test_shared_recovery_keeps_live_edits_when_a_participant_joins(
+    tmp_path: Path, join: str
 ) -> None:
     from agents.items import TResponseInputItem
     from tests.utils.simple_session import SimpleListSession
@@ -1835,6 +1835,7 @@ async def test_shared_recovery_rejects_a_conflicting_new_participant(
     @tool(needs_approval=True)
     def publish() -> str:
         effects.append(note.read_bytes())
+        note.write_bytes(b"published-edit")
         return "published"
 
     # Lose the acknowledgement after committing the approval and its sibling's edit.
@@ -1848,8 +1849,17 @@ async def test_shared_recovery_rejects_a_conflicting_new_participant(
                 raise ValueError("lost acknowledgement")
 
     history = History()
+    join_root = str(root)
+    if join == "trailing_slash":
+        join_root += "/"
+    elif join == "symlink":
+        alias = tmp_path / "alias"
+        alias.symlink_to(root, target_is_directory=True)
+        join_root = str(alias)
     newcomer = SandboxAgent(
-        name="new", default_manifest=manifest, model=ScriptedModel([[assistant_message("done")]])
+        name="new",
+        default_manifest=Manifest(root=join_root),
+        model=ScriptedModel([[assistant_message("done")]]),
     )
     worker = SandboxAgent(
         name="worker",
@@ -1890,7 +1900,7 @@ async def test_shared_recovery_rejects_a_conflicting_new_participant(
     pause = await Runner.run(router, state, session=history, run_config=config)
     state = await RunState.from_string(router, pause.to_state().to_string())
     state.approve(state.get_interruptions()[0])
-    if matching:
+    if join == "matching":
         config = RunConfig(
             sandbox=SandboxRunConfig(
                 client=client, snapshot=LocalSnapshot(base_path=tmp_path, id=fork.stem)
@@ -1904,7 +1914,10 @@ async def test_shared_recovery_rejects_a_conflicting_new_participant(
         with pytest.raises(UserError, match="shared UnixLocal workspace"):
             await Runner.run(router, state, session=history, run_config=config)
     assert effects == [b"original", b"edited"]
-    assert note.read_bytes() == b"edited"
+    assert note.read_bytes() == b"published-edit"
+    with tarfile.open(fork) as saved:
+        contents = saved.extractfile(next(n for n in saved.getnames() if Path(n).name == "note"))
+        assert contents is not None and contents.read() == b"published-edit"
     assert (tmp_path / "project.tar").read_bytes() == original
 
 
