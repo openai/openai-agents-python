@@ -1082,6 +1082,7 @@ class AgentRunner:
                     ),
                     run_state=run_state,
                 )
+                resources.enter_context(sandbox_runtime._session_manager.agent_tool_scope())
                 prompt_cache_key_resolver = PromptCacheKeyResolver.from_run_state(
                     run_state=run_state,
                 )
@@ -3452,6 +3453,7 @@ class AgentRunner:
                 custom_span(name="Agent run", disabled=True)
                 if run_config.tracing_disabled
                 else contextlib.nullcontext(),
+                sandbox_runtime._session_manager.agent_tool_scope(),
                 _session_history_scope(session, run_state),
                 agent_tool_configuration_run(configuration_agent),
                 input_guardrail_tool_gate_scope(
