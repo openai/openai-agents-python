@@ -155,7 +155,7 @@ class SandboxRuntime(Generic[TContext]):
                             )
 
                     async def release() -> None:
-                        await self.cleanup(result)
+                        await self.cleanup(result, failed=result._sandbox_run_failed())
 
                     scoped = _in_run_scope()
                     memory_finished = False
@@ -362,7 +362,11 @@ class SandboxRuntime(Generic[TContext]):
             )
 
     async def cleanup(
-        self, result: RunResult | RunResultStreaming | None = None
+        self,
+        result: RunResult | RunResultStreaming | None = None,
+        *,
+        failed: bool = False,
+        retained_state: bool = False,
     ) -> dict[str, object] | None:
         should_trace_cleanup = self.current_session is not None or bool(self._prepared_agents)
         span_cm = (
@@ -379,7 +383,17 @@ class SandboxRuntime(Generic[TContext]):
             checkpoint = None
         with span_cm:
             try:
-                saved = await self._session_manager.cleanup()
+                recoverable = (
+                    checkpoint is not None
+                    and not checkpoint._terminal_unrecoverable
+                    and not checkpoint._handoff_guardrails_pending
+                    and not (
+                        isinstance(result, RunResultStreaming)
+                        and result._initial_input_guardrails_pending
+                    )
+                    and (result is not None or retained_state)
+                )
+                saved = await self._session_manager.cleanup(failed=failed, recoverable=recoverable)
             except BaseException:
                 if checkpoint is not None:
                     checkpoint._terminal_unrecoverable = True

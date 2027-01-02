@@ -253,7 +253,12 @@ class SandboxRunConfig:
     """
 
     snapshot: SnapshotSpec | SnapshotBase | None = None
-    """Optional sandbox snapshot used for fresh session creation."""
+    """Optional sandbox snapshot used for fresh session creation.
+
+    Failed runs restoring a named archive may save a full copy under a new ID in the sandbox state.
+
+    Copies remain after resume. Manage quotas and delete copies once no checkpoint needs them.
+    """
 
     concurrency_limits: SandboxConcurrencyLimits = field(default_factory=SandboxConcurrencyLimits)
     """Concurrency limits for sandbox materialization work."""
