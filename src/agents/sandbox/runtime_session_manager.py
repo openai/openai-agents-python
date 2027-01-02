@@ -240,7 +240,8 @@ class _SharedWorkspace:
         # insensitive volume even though the tar exclusion would use its exact spelling.
         excluded = session._workspace_archive_exclusions()
         temporary = {path for path, _ in runtime} | excluded
-        temporary_names = {_archive_name_key(p.parts[0]) for p in temporary if p.parts}
+        temporary_paths = {Path(_archive_name_key(p.as_posix())) for p in temporary}
+        temporary_names = {p.parts[0] for p in temporary_paths if p.parts}
         live = set(await run_blocking_workspace_io(os.listdir, manifest.root))
         reserved = {_archive_name_key(name) for name in live}
         reserved.update(_archive_name_key(p.parts[0]) for p in initialized or () if p.parts)
@@ -255,6 +256,13 @@ class _SharedWorkspace:
             if len(path.parts) != 1 or type(entry) is not File:
                 if initialized is not None and path in initialized:
                     continue
+                # LocalDir copies files that are not individually listed in the manifest.
+                if type(entry) is File and len(path.parts) > 1:
+                    nested = Path(_archive_name_key(path.as_posix()))
+                    if any(session._workspace_relpaths_overlap(nested, p) for p in temporary_paths):
+                        raise UserError("Persistent and ephemeral shared UnixLocal inputs overlap.")
+                    if await run_blocking_workspace_io(session._has_handoff_file, path):
+                        continue
                 raise UserError(
                     "A shared UnixLocal handoff can only add File entries at the workspace root. "
                     "Declare other inputs on the routing agent or use a separate workspace."
@@ -297,8 +305,12 @@ class _SharedWorkspace:
         # UnixLocal archives the root itself without following symlinks.
         if await run_blocking_workspace_io(Path(manifest.root).is_symlink):
             raise UserError("A shared UnixLocal handoff cannot add files to a symlink root.")
-        for dest, entry in additions:
-            await session._install_handoff_file(dest, entry)
+        # Resolve every requested group before publishing any files in the caller's root.
+        prepared = [
+            (dest, entry, await session._handoff_group_id(entry)) for dest, entry in additions
+        ]
+        for dest, entry, gid in prepared:
+            session._install_handoff_file(dest, entry, gid)
             # Only a published file can leave another manager with a partial handoff.
             self.handoff_incomplete = True
 

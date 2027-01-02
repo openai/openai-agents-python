@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import grp
 import hashlib
 import io
 import json
@@ -50,7 +51,7 @@ from agents.sandbox.session import (
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.sandbox_session import SandboxSession
 from agents.sandbox.snapshot import LocalSnapshot, NoopSnapshot, SnapshotBase
-from agents.sandbox.types import ExecResult, Permissions, User
+from agents.sandbox.types import ExecResult, Group, Permissions, User
 from agents.testing import ModelStep, ScriptedModel, assistant_message
 from tests.test_computer_tool_lifecycle import FakeComputer
 from tests.test_responses import get_function_tool_call, get_handoff_tool_call
@@ -1302,11 +1303,14 @@ async def test_legacy_resume_replaces_original_agent_id_on_next_pause(
         "nested",
         "top_level",
         "edited",
+        "local_dir",
+        "missing_child",
         "restored",
         "conflict",
         "ancestor",
         "alias",
         "metadata",
+        "missing_group",
         "temporary_alias",
         "temporary_root",
         "invalid_member",
@@ -1320,13 +1324,8 @@ async def test_legacy_resume_replaces_original_agent_id_on_next_pause(
 async def test_shared_handoff_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, streamed: bool, case: str
 ) -> None:
-    # Avoid a nested sandbox for chmod and control the exact failure before publication.
-    fail_metadata = case == "metadata"
-
+    # Avoid a nested sandbox for entries applied through the ordinary manifest path.
     async def metadata(entry: BaseEntry, session: BaseSandboxSession, dest: Path) -> None:
-        if fail_metadata:
-            assert dest.read_bytes() == b"new input"
-            raise OSError("metadata failed")
         dest.chmod(entry.permissions.to_mode())
 
     monkeypatch.setattr(BaseEntry, "_apply_metadata", metadata)
@@ -1365,8 +1364,39 @@ async def test_shared_handoff_manifest(
     previous: dict[str | Path, BaseEntry] = {}
     inputs: dict[str | Path, BaseEntry] = {"brief.txt": File(content=b"new input")}
     expected = {"brief.txt": b"new input"}
+    if case == "missing_group":
+
+        def missing_group(name: str) -> grp.struct_group:
+            raise KeyError(name)
+
+        monkeypatch.setattr(grp, "getgrnam", missing_group)
+        inputs["second"] = File(content=b"second", group=Group(name="missing", users=[]))
     if case == "metadata":
-        inputs["brief.txt"] = File(content=b"new input", permissions=Permissions.from_mode(0o600))
+        # Exercise named group selection without requiring a host group or changing ownership.
+        group_targets: list[os.stat_result] = []
+        chmod = os.fchmod
+
+        def lookup(name: str) -> grp.struct_group:
+            assert name == "team"
+            return grp.struct_group((name, "", 12345, []))
+
+        def assign_group(fd: int, uid: int, gid: int) -> None:
+            assert (uid, gid) == (-1, 12345)
+            group_targets.append(os.fstat(fd))
+
+        def fail_chmod(fd: int, mode: int) -> None:
+            assert os.path.samestat(group_targets[-1], os.fstat(fd))
+            assert mode == 0o640
+            raise OSError("metadata failed")
+
+        monkeypatch.setattr(grp, "getgrnam", lookup)
+        monkeypatch.setattr(os, "fchown", assign_group)
+        monkeypatch.setattr(os, "fchmod", fail_chmod)
+        inputs["brief.txt"] = File(
+            content=b"new input",
+            group=Group(name="team", users=[]),
+            permissions=Permissions.from_mode(0o640),
+        )
         root.mkdir()
         (root / "note").write_bytes(b"edited")
         expected["note"] = b"edited"
@@ -1403,6 +1433,14 @@ async def test_shared_handoff_manifest(
         inputs = {"first": File(content=b"first"), **inputs}
     if case == "alias":
         previous["Brief.txt/note"] = File(content=b"initial")
+    if case in ("local_dir", "missing_child"):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "inputs").mkdir()
+        (tmp_path / "inputs/input.txt").write_bytes(b"initial")
+        previous["data"] = LocalDir(src=Path("inputs"))
+        child = "data/input.txt" if case == "local_dir" else "data/missing.txt"
+        inputs[child] = File(content=b"default")
+        expected["data/input.txt"] = b"edited"
     if case == "edited":
         previous = {"note": File(content=b"initial"), "deleted": File(content=b"initial")}
         root.mkdir()
@@ -1430,8 +1468,12 @@ async def test_shared_handoff_manifest(
 
     def observe(_: object) -> ModelStep:
         if case == "metadata":
-            assert (root / "brief.txt").stat().st_mode & 0o777 == 0o600
-        reads.append({p.name: p.read_bytes() for p in root.iterdir() if p.is_file()})
+            current = (root / "brief.txt").stat()
+            assert current.st_mode & 0o777 == 0o640
+            assert len(group_targets) == 2 and os.path.samestat(group_targets[-1], current)
+        reads.append(
+            {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+        )
         return ModelStep(output=[assistant_message("done")])
 
     worker = SandboxAgent(
@@ -1441,6 +1483,9 @@ async def test_shared_handoff_manifest(
     )
 
     def transfer(_: object) -> ModelStep:
+        if case in ("local_dir", "missing_child"):
+            assert (root / "data/input.txt").read_bytes() == b"initial"
+            (root / "data/input.txt").write_bytes(b"edited")
         if case == "edited":
             assert not (root / "preexisting").exists()
             (root / "deleted").unlink()
@@ -1491,7 +1536,9 @@ async def test_shared_handoff_manifest(
         "alias",
         "conflict",
         "metadata",
+        "missing_group",
         "subpath",
+        "missing_child",
         "temporary_alias",
         "temporary_root",
         "invalid_member",
@@ -1500,22 +1547,32 @@ async def test_shared_handoff_manifest(
         "root_alias",
         "unicode_alias",
     )
-    error = "metadata failed" if case == "metadata" else "shared UnixLocal"
-    with pytest.raises(UserError, match=error) if rejected else nullcontext():
+
+    async def run(prompt: str) -> None:
         if streamed:
-            result = Runner.run_streamed(agent, "go", run_config=run_config)
+            result = Runner.run_streamed(agent, prompt, run_config=run_config)
             async for _ in result.stream_events():
                 pass
             assert result.final_output == "done"
         else:
-            assert (await Runner.run(agent, "go", run_config=run_config)).final_output == "done"
+            assert (await Runner.run(agent, prompt, run_config=run_config)).final_output == "done"
+
+    error = "metadata failed" if case == "metadata" else "shared UnixLocal"
+    with pytest.raises(UserError, match=error) if rejected else nullcontext():
+        await run("go")
     if rejected:
         assert reads == []
+        if case == "missing_child":
+            assert (root / "data/input.txt").read_bytes() == b"edited"
+            assert not (root / "data/missing.txt").exists()
+            assert not (root / "brief.txt").exists()
+            assert not archive.exists()
+            return
         if case == "mounted_root":
             apply_mount.assert_not_called()
         if case == "root_alias":
             assert root.is_symlink()
-        if case not in ("ancestor", "conflict", "metadata"):
+        if case not in ("ancestor", "conflict", "metadata", "missing_group"):
             assert not list(root.iterdir())
             assert not archive.exists()
             return
@@ -1525,7 +1582,14 @@ async def test_shared_handoff_manifest(
         assert not archive.exists()
         if case == "metadata":
             assert list(root.iterdir()) == [root / "note"]
-            fail_metadata = False
+            monkeypatch.setattr(os, "fchmod", chmod)
+        elif case == "missing_group":
+            assert not list(root.iterdir())
+            expected = {"brief.txt": b"corrected", "second": b"second"}
+            worker.default_manifest = Manifest(
+                root=str(root),
+                entries={name: File(content=data) for name, data in expected.items()},
+            )
         else:
             assert (root / "brief.txt").is_dir()
             assert not (root / "first").exists()
@@ -1536,7 +1600,7 @@ async def test_shared_handoff_manifest(
         assert isinstance(router.model, ScriptedModel)
         agent.model.enqueue(ModelStep.respond(delegate))
         router.model.enqueue([get_handoff_tool_call(worker)])
-        assert (await Runner.run(agent, "retry", run_config=run_config)).final_output == "done"
+        await run("retry")
 
     persisted = {}
     with tarfile.open(archive) as saved:
@@ -1544,9 +1608,9 @@ async def test_shared_handoff_manifest(
             if member.isfile():
                 contents = saved.extractfile(member)
                 assert contents is not None
-                persisted[Path(member.name).name] = contents.read()
+                persisted[Path(member.name).as_posix()] = contents.read()
                 if case == "metadata" and Path(member.name).name == "brief.txt":
-                    assert member.mode & 0o777 == 0o600
+                    assert member.mode & 0o777 == 0o640
     visible = expected.copy()
     if "scratch" in inputs:
         visible["scratch"] = b"temporary"

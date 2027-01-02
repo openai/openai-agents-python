@@ -10,6 +10,7 @@ import asyncio
 import copy
 import errno
 import fcntl
+import grp
 import inspect
 import io
 import json
@@ -30,10 +31,12 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path, PurePosixPath
+from stat import S_IMODE, S_ISREG
 from typing import IO, Literal, cast
 
 from pydantic import PrivateAttr
 
+from ...exceptions import UserError
 from ...logger import log_tool_action_warning
 from .._mount_security import redact_mount_error_data
 from ..entries import File, LocalDir, Mount
@@ -1707,7 +1710,26 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         resolved = lexical.parent.resolve(strict=False) / lexical.name
         return self._files.authorize(resolved, for_write=for_write)
 
-    async def _install_handoff_file(self, dest: Path, entry: File) -> None:
+    def _has_handoff_file(self, relative: Path) -> bool:
+        """Check an existing workspace file without following links below the root."""
+        target = self.normalize_path(self._workspace_root_path()) / relative
+        try:
+            with self._files.parent(target) as (parent, name):
+                return S_ISREG(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+
+    @staticmethod
+    async def _handoff_group_id(entry: File) -> int | None:
+        if entry.group is None:
+            return None
+        try:
+            group = await run_blocking_workspace_io(grp.getgrnam, entry.group.name)
+        except KeyError:
+            raise UserError("Unknown group for a shared UnixLocal file input.") from None
+        return group.gr_gid
+
+    def _install_handoff_file(self, dest: Path, entry: File, gid: int | None) -> None:
         """Publish a complete input without replacing a live file, even on a later retry."""
         target = self.normalize_path(dest.parent, for_write=True) / dest.name
         with self._files.parent(target, for_write=True) as (parent, name):
@@ -1718,7 +1740,10 @@ class UnixLocalSandboxSession(BaseSandboxSession):
                 try:
                     stream.write(entry.content)
                     stream.flush()
-                    await entry._apply_metadata(self, target.with_name(staging))
+                    # Keep metadata changes bound to the file we opened until publication.
+                    if gid is not None:
+                        os.fchown(fd, -1, gid)
+                    os.fchmod(fd, S_IMODE(entry.permissions.to_mode()))
                     if not os.path.samestat(
                         original, os.stat(staging, dir_fd=parent, follow_symlinks=False)
                     ):
