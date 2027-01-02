@@ -107,6 +107,14 @@ Choose a different mechanism when the goal is different:
 -   Register one handoff per destination if there are multiple possible specialists. `input_type` can add metadata to the chosen handoff, but it does not dispatch between destinations.
 -   If you want structured input for a nested specialist without transferring the conversation, prefer [`Agent.as_tool(parameters=...)`][agents.agent.Agent.as_tool]. See [tools](tools.md#structured-input-for-tool-agents).
 
+## Restore a custom handoff
+
+If you construct a [`Handoff`][agents.handoffs.Handoff] with an `on_invoke_handoff` callback that chooses a destination at runtime, pass `target_agents=[billing, support]` to the constructor for the agents the callback can return. Rebuild the same graph when restoring `RunState`. This lets the SDK associate a pending approval with the agent that requested it, even if the destination is reachable only through the callback.
+
+If you save interruptions or resume runner-managed sandbox workspaces, give each newly reachable agent a unique name. Include descendants of the declared destinations, even inside an agent used as a tool. Adding `target_agents` must preserve the IDs the SDK assigns to existing agents. A conflict can prevent the SDK from saving or restoring the run. See [Versioning pending tasks](human_in_the_loop.md#versioning-pending-tasks) for existing approvals.
+
+The callback still chooses and authorizes the destination. `target_agents` neither restricts routing nor adds handoff tools to the model. For a fixed destination, use `handoff(agent)`.
+
 ## Input filters
 
 When a handoff occurs, it's as though the new agent takes over the conversation, and gets to see the entire previous conversation history. If you want to change this, you can set an [`input_filter`][agents.handoffs.Handoff.input_filter]. An input filter is a function that receives the existing input via a [`HandoffInputData`][agents.handoffs.HandoffInputData], and must return a new `HandoffInputData`.
@@ -151,7 +159,7 @@ handoff_obj = handoff(
 
 1. This will automatically remove all tool-related items from the history when `FAQ agent` is called.
 
-`remove_all_tools` removes structured tool items. It does not redact tool arguments or results already copied into ordinary messages or nested-history summaries. Use a custom input filter to remove or redact those message contents when needed.
+`remove_all_tools` removes structured tool items, reasoning items and persistent reasoning timing records. It does not redact tool arguments or results already copied into ordinary messages or nested-history summaries. Use a custom input filter to remove or redact those message contents when needed.
 
 If the model calls a function and hands off in the same response, `remove_all_tools` can drop the completed call and its result. If the run then pauses for approval, `RunState.from_json()` can fail to restore it.
 

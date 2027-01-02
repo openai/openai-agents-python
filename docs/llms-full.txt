@@ -28,6 +28,8 @@ The Agents SDK delivers a focused set of Python primitives—agents, tools, guar
 - [Multi-agent patterns](https://openai.github.io/openai-agents-python/multi_agent/): Architecture playbook for designing specialist teams, escalation workflows, and role-based collaboration strategies.
 - [Guardrails](https://openai.github.io/openai-agents-python/guardrails/): Create synchronous or asynchronous checks, short-circuit runs, and emit structured validation reports.
 - [Tools](https://openai.github.io/openai-agents-python/tools/): Turn Python callables into structured tools, manage schemas, compose tool contexts, and test tool execution paths.
+- [Skills and plugins](https://openai.github.io/openai-agents-python/skills/): Load procedures, combine packages, and control access to files and scripts.
+- [Live input queues](https://openai.github.io/openai-agents-python/running_agents/#send-input-from-another-process): Send follow-ups and corrections across workers with SQLite or Redis.
 - [Model Context Protocol](https://openai.github.io/openai-agents-python/mcp/): Integrate MCP servers so agents can dynamically request data or actions from external providers via a standard protocol.
 
 ## Modality-Specific Guides
@@ -45,6 +47,13 @@ The Agents SDK delivers a focused set of Python primitives—agents, tools, guar
 - [API index](https://openai.github.io/openai-agents-python/ref/): Directory of all documented modules, classes, and functions in the SDK.
 - [agents.Agent](https://openai.github.io/openai-agents-python/ref/agent/): Constructor arguments, behaviors, guardrail hooks, and serialization helpers.
 - [runs and runners](https://openai.github.io/openai-agents-python/ref/run/): Runner interfaces for launching agents, streaming events, handling cancellations, and background execution.
+- [Skill](https://openai.github.io/openai-agents-python/ref/skills/skill/): Load a procedure from Markdown, directories, ZIP files, Git, or the OpenAI Skills API.
+- [Skill configuration](https://openai.github.io/openai-agents-python/ref/skills/config/): Configure discovery, selection, and permissions.
+- [Script runtime](https://openai.github.io/openai-agents-python/ref/skills/script_runtime/): Configure script execution and approval.
+- [Git source](https://openai.github.io/openai-agents-python/ref/skills/sources/): Resolve pinned packages from a repository.
+- [Plugin](https://openai.github.io/openai-agents-python/ref/plugins/plugin/): Import packaged skills and bind approved MCP clients.
+- [In-memory input queue](https://openai.github.io/openai-agents-python/ref/run_input_queue/in_memory/): Send updates on the run's event loop.
+- [Remote input queues](https://openai.github.io/openai-agents-python/ref/run_input_queue/remote/): Manage ownership, delivery, and recovery with [SQLite](https://openai.github.io/openai-agents-python/ref/run_input_queue/sqlite/) or [Redis](https://openai.github.io/openai-agents-python/ref/run_input_queue/redis/).
 - [memory interfaces](https://openai.github.io/openai-agents-python/ref/memory/): Session memory primitives, storage adapters, and utilities for retrieving historical context.
 - [repl utilities](https://openai.github.io/openai-agents-python/ref/repl/): Programmatic access to the interactive REPL loop and inspection helpers.
 - [tool base classes](https://openai.github.io/openai-agents-python/ref/tool/): Tool registration, invocation, and structured argument parsing.

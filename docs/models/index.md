@@ -33,7 +33,7 @@ With the default OpenAI provider, the SDK checks these settings in order and use
 2. **For one agent**, `Agent.model` sets the model for that agent.
 3. **For your application**, `OPENAI_DEFAULT_MODEL` sets the default when neither the run nor the agent specifies a model.
 
-If you leave all three unset, the SDK uses [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) with `reasoning.effort="none"` and `verbosity="low"`.
+If you leave all three unset, the SDK uses [`gpt-6-luna`](https://developers.openai.com/api/docs/models/gpt-6-luna). With the default Responses settings, the SDK sets `verbosity="low"` and leaves reasoning effort to the API (currently `"medium"`). To keep the model used in SDK 0.30.0, set `OPENAI_DEFAULT_MODEL=gpt-5.6-luna`.
 
 To change the application default, set the environment variable before starting your application.
 
@@ -63,7 +63,11 @@ If you previously used a saved OpenAI prompt to select a model or configure its 
 
 ### Reasoning and verbosity
 
-Start with the defaults for your chosen model. For example, the SDK sets low text verbosity for [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol) and leaves reasoning effort to the API. GPT-6.2 Sol rejects `effort="none"`, even though the SDK uses that value for its built-in default model.
+Start with the defaults for your chosen model. For example, the SDK sets low text verbosity for [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol) and leaves reasoning effort to the API. GPT-6.2 Sol rejects `effort="none"`.
+
+When neither the agent nor the run specifies a model and the default is `gpt-6-luna`, the SDK sets implicit reasoning effort to `"none"` for requests with `temperature`, `top_p` or log probabilities. If you explicitly set `model="gpt-6-luna"`, [set the compatible effort yourself](#mixing-models-in-one-workflow) when using those options. The SDK preserves explicit reasoning settings.
+
+For Chat Completions with GPT-6 Luna and function tools, the OpenAI adapter supplies `reasoning_effort="none"` when you omit the effort. Use the Responses API for tool calls with reasoning enabled.
 
 To reduce reasoning time, try a lower effort supported by the model. Use [`ModelSettings`][agents.model_settings.ModelSettings] to adjust reasoning effort and text verbosity independently.
 
@@ -84,9 +88,9 @@ Check the [reasoning guide](https://developers.openai.com/api/docs/guides/reason
 
 For browser tasks, try [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra) to interpret screenshots and choose actions. Set `model="gpt-6.1-terra"` on the agent and register [`ComputerTool`][agents.tool.ComputerTool].
 
-The [built-in default model](#default-model), [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna), also supports computer use.
+The [built-in default model](#default-model), `gpt-6-luna`, also supports computer use.
 
-The model on the Responses request determines which payload the SDK sends. GPT-6.1 Terra and GPT-5.6 Luna use the built-in `computer` tool. Explicit `computer-use-preview` requests keep the older `computer_use_preview` payload.
+The model on the Responses request determines which payload the SDK sends. GPT-6.1 Terra and GPT-6 Luna use the built-in `computer` tool. Explicit `computer-use-preview` requests keep the older `computer_use_preview` payload.
 
 With a registered [`ComputerTool`][agents.tool.ComputerTool], `tool_choice="computer"`, `"computer_use"`, and `"computer_use_preview"` are normalized to the built-in selector that matches the effective request model. If no `ComputerTool` is registered, those strings continue to behave like ordinary function names.
 
@@ -102,6 +106,14 @@ The following tool features are supported only with OpenAI Responses models:
 -   [`ProgrammaticToolCallingTool`][agents.tool.ProgrammaticToolCallingTool], `allowed_callers`, and `tool_choice="programmatic_tool_calling"`
 
 These features are rejected on Chat Completions models and on non-Responses backends. When you use deferred-loading tools, add `ToolSearchTool()` to the agent and let the model load tools through `auto` or `required` tool choice instead of forcing bare namespace names or deferred-only function names. See [Hosted tool search](../tools.md#hosted-tool-search) and [Programmatic Tool Calling](../tools.md#programmatic-tool-calling) for setup details and current constraints.
+
+### Regional OpenAI endpoints
+
+The SDK recognizes regional OpenAI hosts such as `eu.api.openai.com` over HTTPS and secure WebSockets. These endpoints are eligible for SDK-generated `prompt_cache_key` values. A custom proxy hostname does not receive an automatically generated key.
+
+For Chat Completions on regional endpoints, the SDK requests streaming usage by default and omits `store` unless you set it explicitly. Only the global `https://api.openai.com` endpoint gets the SDK default of `store=True`.
+
+On both global and regional Chat Completions endpoints, the SDK sends `ModelSettings.max_tokens` as `max_completion_tokens` unless you supply `extra_body` or set `max_completion_tokens` or `prediction` in `extra_args`. Setting `max_tokens` both directly and in `extra_args` raises `TypeError` before the SDK sends the request.
 
 ### Responses WebSocket transport
 
@@ -344,6 +356,8 @@ The Any-LLM adapter requires Python 3.11 or later. On Python 3.10, pip installs 
 
 If you need Any-LLM, install `openai-agents[any-llm]`, then start from [`examples/model_providers/any_llm_auto.py`](https://github.com/openai/openai-agents-python/tree/main/examples/model_providers/any_llm_auto.py) or [`examples/model_providers/any_llm_provider.py`](https://github.com/openai/openai-agents-python/tree/main/examples/model_providers/any_llm_provider.py). You can use `any-llm/...` model names with [`MultiProvider`][agents.MultiProvider], instantiate `AnyLLMModel` directly, or use `AnyLLMProvider` at run scope. If you need to pin the model surface explicitly, pass `api="responses"` or `api="chat_completions"` when constructing `AnyLLMModel`.
 
+For the `gemini` provider, the SDK's Any-LLM adapter defaults to Chat Completions because the SDK sends a list of input items and the Gemini Responses adapter expects a string. Explicitly selecting an API still requires provider support for that API and the input format. If you request `api="responses"` and the provider reports no Responses support, the SDK raises `UserError`.
+
 On the Any-LLM Chat Completions path, [`ModelSettings.extra_body`][agents.model_settings.ModelSettings.extra_body] remains a nested `extra_body` argument. The Agents SDK does not merge that mapping into Any-LLM's top-level call arguments, so keep provider-specific request-body fields inside the `extra_body` mapping.
 
 Any-LLM remains a third-party adapter layer, so provider dependencies and capability gaps are defined upstream by Any-LLM rather than by the SDK. Usage metrics are propagated automatically when the upstream provider returns them, but streamed Chat Completions backends may require `ModelSettings(include_usage=True)` before they emit usage chunks. Validate the exact provider backend you plan to deploy if you depend on structured outputs, tool calling, usage reporting, or Responses-specific behavior.
@@ -466,7 +480,7 @@ Use the standard OpenAI Responses model with a top-level agent. A parent can't r
 
 Leave `truncation` unset. The SDK reserves the `clock` namespace for the hosted tool. Persistent reasoning doesn't support Chat Completions, `conversation_id`, `OpenAIConversationsSession`, or [hosted multi-agent](#hosted-multi-agent-experimental). You can use local history or [chain stored responses](../results.md#server-managed-continuation) with `previous_response_id`.
 
-Check the worker's deadline setting before resuming an approved tool. After a deadline checkpoint or with a staged renewal, an [`OpenAIResponsesModel`][agents.models.openai_responses.OpenAIResponsesModel] instance lets the SDK check the setting before running the tool. With a model name or the default model, the tool can run first. If the SDK then reports a missing setting, correct it and resume from the updated `RunState` to keep the tool result.
+Keep the worker's model, provider and deadline settings consistent on resume. When you stage a renewal alongside an approved tool, the runner resolves the model and checks the OpenAI adapter and deadline settings before running the tool, including when you use a model name or the default. A previous deadline checkpoint alone doesn't guarantee this early check for a model name. See [how to resume an expired deadline](../running_agents.md#resume-in-another-process).
 
 ### Common advanced `ModelSettings` options
 

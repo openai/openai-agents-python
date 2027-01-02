@@ -1,0 +1,3 @@
+# `Skill`
+
+::: agents.skills.skill

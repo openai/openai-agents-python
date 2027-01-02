@@ -1,0 +1,3 @@
+# `Plugin`
+
+::: agents.plugins.plugin

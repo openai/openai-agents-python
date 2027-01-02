@@ -290,6 +290,8 @@ print(result.final_output)
 
 By default, the SDK checks whether the history meets the compaction threshold after each turn. The runner skips automatic standalone compaction if the latest model input or output includes a `configuration_update`, such as a deadline renewal. It also skips this step if it can't inspect the history, for example when the input contains an `item_reference`.
 
+A manual `await session.run_compaction({"force": True})` still skips compaction if a synchronous function call lacks its output or a hosted MCP approval request lacks its response. Resolve the pending requests, save the corresponding outputs or decisions, then call `run_compaction()` again.
+
 You can configure [server-side compaction](../models/index.md#advanced-openai-responses-settings) separately with `ModelSettings.context_management`. Compaction doesn't renew a reasoning deadline.
 
 If you restore a run with `RunState.from_json()` to approve a tool call, the runner can save the tool result and final answer but skip automatic compaction. The saved state doesn't tell the runner whether another writer changed the session during the pause. A later turn with new input can compact the history after reading it again.

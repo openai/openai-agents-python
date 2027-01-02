@@ -14,6 +14,7 @@ Use this page as the hub for agent definition. Jump to the adjacent guide that m
 | --- | --- |
 | Choose a model or provider setup | [Models](models/index.md) |
 | Add capabilities to the agent | [Tools](tools.md) |
+| Give the agent reusable procedures | [Skills and plugins](skills.md) |
 | Run an agent against a real repo, document bundle, or isolated workspace | [Sandbox agents quickstart](sandbox_agents.md) |
 | Decide between manager-style orchestration and handoffs | [Agent orchestration](multi_agent.md) |
 | Configure handoff behavior | [Handoffs](handoffs.md) |
@@ -34,6 +35,8 @@ The most common properties of an agent are:
 | `model` | no | Which LLM to use. See [Models](models/index.md). |
 | `model_settings` | no | Model tuning parameters such as `temperature`, `top_p`, and `tool_choice`. |
 | `tools` | no | Tools the agent can call. See [Tools](tools.md). |
+| `skills`, `plugins` | no | Add individual procedures or packages to a shared [skill catalog](skills.md). |
+| `skill_config` | no | Control skill discovery, selection, diagnostics, file access and script execution. See [skill settings](skills.md#choose-how-the-model-finds-skills). |
 | `mcp_servers` | no | MCP servers that provide MCP-backed tools to the agent. See the [MCP guide](mcp.md). |
 | `mcp_config` | no | Fine-tune how MCP tools are prepared, such as converting their schemas to strict mode and formatting MCP failures. See the [MCP guide](mcp.md#agent-level-mcp-configuration). |
 | `input_guardrails` | no | Check the initial request if this agent starts the run. Also check new input when this agent receives it. To check the destination agent's full input, enable [input guardrails after a handoff](guardrails.md#input-guardrails-after-a-handoff). |
@@ -305,7 +308,7 @@ Input guardrails can check the initial request while the agent runs. Output guar
 
 ## Cloning/copying agents
 
-By using the `clone()` method on an agent, you can duplicate an Agent, and optionally change any properties you like.
+Use `clone()` to copy an agent and override its properties. For [skills and plugins](skills.md#choose-how-the-model-finds-skills), passing a new `skill_config` replaces the entire configuration.
 
 ```python
 pirate_agent = Agent(
@@ -408,7 +411,7 @@ agent = Agent(
 )
 ```
 
-- `ToolsToFinalOutputFunction`: A custom function that processes tool results and decides whether to end the run with a final output or continue processing with the LLM.
+- `ToolsToFinalOutputFunction`: A custom function that processes tool results and decides whether to end the run with a final output or continue processing with the LLM. For a nested agent that paused for approval, use the completed tool's `output`. The callback receives `agent_run_result=None` in place of an internal resume checkpoint.
 
 ```python
 from agents import Agent, FunctionToolResult, RunContextWrapper

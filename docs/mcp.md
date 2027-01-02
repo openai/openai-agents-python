@@ -13,6 +13,8 @@ The Agents Python SDK understands multiple MCP transports. This lets you reuse e
 
     MCP tools can expose data from the model context and perform actions with the credentials you provide. Connect only to servers you trust, use least-privilege credentials, keep access tokens in authorization fields or headers rather than URLs, and require approval for sensitive operations. See the [OpenAI MCP security guidance](https://developers.openai.com/api/docs/guides/tools-connectors-mcp#risks-and-safety).
 
+If a plugin declares your server in `mcp.json`, [bind the declaration to an approved client](skills.md#connect-mcp-servers). Your application still manages the connection.
+
 ## Choosing an MCP integration
 
 Before wiring an MCP server into an agent decide where the tool calls should execute and which transports you can reach. The matrix below summarises the options that the Python SDK supports.
@@ -287,6 +289,8 @@ The constructor accepts additional options:
 - `failure_error_function` customizes model-visible MCP tool failure messages; set it to `None` to raise errors instead.
 - `tool_meta_resolver` injects per-call MCP `_meta` payloads before `call_tool()`.
 - `custom_data_extractor` receives `MCPToolCustomDataContext` and returns SDK-only custom data for emitted MCP tool output items.
+
+With MCP Python SDK 2.4, `MCPServerStreamableHttp` can keep the shared session open when an individual HTTP POST fails with a network error. A later call can use the same session once connectivity returns. The failed call still reports an error if retries are disabled or exhausted. Check for side effects before repeating a tool call.
 
 ### Approval policies for local MCP servers
 

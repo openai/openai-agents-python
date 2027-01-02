@@ -197,7 +197,9 @@ By default, `SandboxAgent.capabilities` uses `Capabilities.default()`, which inc
 
 The `view_image` tool identifies PNG, JPEG, GIF, WebP, BMP, and TIFF raster images from their file content, not from the filename extension. A filename with a raster-image extension is rejected when its content is unsupported, while supported raster content can be loaded even when the filename has no image extension. For `.svg` and `.svgz` files, the tool retains filename-based compatibility in addition to recognizing SVG markup from file content.
 
-For skills, choose the source based on how you want them materialized:
+Use [`SandboxAgent.skills` and `plugins`](../skills.md) for procedures the model reads directly. To make files available in the sandbox workspace, use the `Skills` capability. Give direct and workspace skills distinct names.
+
+For workspace skills, choose the source based on how you want them materialized:
 
 - `Skills(lazy_from=LocalDirLazySkillSource(...))` is a good default for larger local skill directories because the model can discover the index first and load only what it needs.
 - `LocalDirLazySkillSource(source=LocalDir(src=...))` reads from the filesystem where the SDK process is running. Pass the original host-side skills directory, not a path that only exists inside the sandbox image or workspace.
@@ -359,7 +361,13 @@ run_config = RunConfig(
 
 To [start a fresh session from saved files](#start-from-a-snapshot), pass a `LocalSnapshot` or `RemoteSnapshot` with the saved snapshot ID. To [resume a specific session](#resume-from-session-state), pass `session_state` instead.
 
-If you already have a `LocalSnapshotSpec` or `RemoteSnapshotSpec`, pass `snapshot=spec.build(saved_id)` to reuse a saved snapshot. If your application manages the original session, get `saved_id` from `session.state.snapshot.id` and wait for the session to save the workspace before starting a fresh session. When the runner manages the fresh session, it saves changes back to the same snapshot ID during cleanup.
+If you already have a `LocalSnapshotSpec` or `RemoteSnapshotSpec`, pass `snapshot=spec.build(saved_id)` to reuse a saved snapshot. If your application manages the original session, get `saved_id` from `session.state.snapshot.id` and wait for the session to save the workspace before starting a fresh session. After a successful run, the runner saves changes from the fresh session back to the same snapshot ID during cleanup.
+
+Give independent workspaces distinct snapshot destinations. For example, if two agents need separate workspaces across a handoff, reuse a snapshot spec so each gets a new ID. Passing the same concrete `LocalSnapshot` or `RemoteSnapshot` points both agents at one archive. The runner rejects conflicting saves. To share live changes, pass the same running session through `SandboxRunConfig.session`.
+
+Wait for the run to finish, including draining `stream_events()` for a streamed run, before saving a paused `RunState`. If the runner cannot save the workspace, the paused state can become unusable. Check the last successful snapshot and any tool side effects before restarting.
+
+If a fresh run restores an existing archive and then fails, the runner can save a full recovery copy under a new snapshot ID in the sandbox state. Resuming does not delete that copy. Allow space for recovery copies and remove them only after all checkpoints that depend on them have expired.
 
 If you omit `snapshot`, the runtime tries to use a default local snapshot location when it can. If that cannot be set up, it falls back to a no-op snapshot. You can also pass a no-op snapshot explicitly to disable persistence. Mounted and ephemeral paths are not copied into snapshots as durable workspace contents.
 
@@ -709,7 +717,7 @@ run_config = RunConfig(
 )
 ```
 
-If the archive does not exist yet, the first run starts from the manifest. During cleanup, the runner saves the workspace to `my-project.tar`. Each subsequent fresh run with the same configuration restores the files before the agent starts and updates the same archive during cleanup.
+If the archive does not exist yet, the first run starts from the manifest. During cleanup, the runner saves the workspace to `my-project.tar`. Each subsequent fresh run with the same configuration restores the files before the agent starts. A successful run updates the same archive during cleanup.
 
 For remote storage, pass `RemoteSnapshot(id="my-project", client_dependency_key="store")` and register your snapshot client under the same dependency key. The [remote snapshot example](https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/sandbox_agent_with_remote_snapshot.py) shows how to register the client. Both that example and the [local memory example](https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/memory.py) use `client.resume(sandbox.state)` to continue a session.
 

@@ -42,6 +42,8 @@ By default, the SDK traces the following:
 -   Audio outputs (text-to-speech) are wrapped in a `speech_span()`
 -   The SDK may parent related audio spans under a `speech_group_span()`
 
+For agents with [skills and plugins](skills.md#inspect-a-run-and-resume-approvals), inspect the turn span's `skills` field to see which procedures reached a model request. Keep turn spans enabled to see this field. Set `SkillConfig(diagnostics=True)` to record additional resolution and read spans.
+
 By default, the trace name is the literal string `Agent workflow`. You can set this name if you use `trace`, or you can configure the name and other properties with the [`RunConfig`][agents.run.RunConfig].
 
 If you want a more compact hierarchy, disable the automatic task and turn spans for a run. Agent, generation, function, guardrail, handoff, and custom spans are still recorded.

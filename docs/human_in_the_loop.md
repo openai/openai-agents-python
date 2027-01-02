@@ -14,6 +14,8 @@ Set `needs_approval` to `True` to always require approval or provide an async fu
 
 Callable approval rules fail closed when the SDK cannot safely inspect the arguments. If the arguments are missing, empty, contain only whitespace, are malformed JSON, are valid JSON but not an object (for example, `null` or a list), or contain non-standard constants such as `NaN`, `Infinity`, or `-Infinity`, the callable is not invoked and the call requires manual approval. This behavior is the same for Runner and Realtime tool calls.
 
+For a decorated function tool, the SDK calls the approval rule only if validation preserves the supplied values and types. The order of the top-level parameters can vary, but validation must preserve key order within dictionary values. If validation would add a default or convert a value, the SDK asks for manual approval instead. It also asks for approval before running custom validators or custom default factories.
+
 ```python
 from agents import Agent
 from agents.decorators import tool
@@ -53,6 +55,22 @@ For `ComputerTool`, use `on_safety_check` to accept or reject safety checks retu
 3. If the approval rule requires approval and no decision for that tool call is stored, execution pauses, and `RunResult.interruptions` (or `RunResultStreaming.interruptions`) contains [`ToolApprovalItem`][agents.items.ToolApprovalItem] entries with details such as `agent.name`, `tool_name`, and `arguments`. This includes approvals raised after a handoff or inside nested `Agent.as_tool()` executions.
 4. Convert the result to a `RunState` with `result.to_state()`, call `state.approve(...)` or `state.reject(...)`, and then resume with `Runner.run(agent, state)` or `Runner.run_streamed(agent, state)`, where `agent` is the original top-level agent for the run.
 5. The resumed run continues where it left off and will re-enter this flow if new approvals are needed.
+
+For a decorated function tool, compare the model's raw `arguments` with `ToolApprovalItem.effective_arguments` before deciding. The preview shows the Python parameter names and JSON-compatible values after conversions and defaults. For example, a tool with `strict_mode=False` and a parameter `copies: int = 1` can receive `{"copies": 1}` even when the model sent `{}`.
+
+```python
+pending_reviews = [
+    {
+        "agent": item.agent.name,
+        "tool": item.qualified_name,
+        "raw": item.arguments,
+        "preview": item.effective_arguments,
+    }
+    for item in result.interruptions
+]
+```
+
+Show both values only to authorized reviewers. The raw arguments can contain sensitive data, and the preview can reveal sensitive defaults the model never saw. The preview uses the current tool definition on a standard `Agent`. It returns `None` if the SDK cannot safely preview the call, for example if validation fails, the tool is conditionally enabled, or the agent is a subclass. Treat `None` as an unavailable preview. The preview does not approve the call or freeze its arguments for execution.
 
 For a runnable test of both decisions with `ScriptedModel`, see [Test tool approval and rejection](testing.md#test-tool-approval-and-rejection).
 
@@ -275,6 +293,18 @@ Serialized run state includes your app context plus SDK-managed runtime metadata
 
 If approvals may sit for a while, store a version marker for your agent definitions or SDK alongside the serialized state. You can then route deserialization to the matching code path to avoid incompatibilities when models, prompts, or tool definitions change.
 
-A snapshot requires `RunState` schema `1.29` if it contains new approval requests that still await their first session write. Model checkpoints, turn decisions, provider timing records, and saved reasoning effort updates also require `1.29`. If a nested run requires `1.29`, so does the entire snapshot. Workers running SDK `0.29.0` can read up to schema `1.28` and reject these snapshots.
+Give each agent a unique name before starting a new workflow that can pause. For outstanding approvals, restore the original agent graph, including agent names and fixed handoff destinations. Renaming an agent cannot repair an ambiguous checkpoint.
+
+If agents share a name, a change in default model settings can change how the SDK distinguishes them. In that case, the SDK needs enough evidence in the saved handoff history to identify the agent that requested approval. For example, a recorded handoff to a single fixed destination can establish ownership. If several destinations remain possible, the SDK rejects the checkpoint. A custom callback can leave the destination ambiguous even with the original graph.
+
+The minimum `RunState` reader version depends on the data saved, including nested runs. Workers on SDK `0.29.0` can read through schema `1.28` and workers on `0.30.0` through `1.29`.
+
+| Minimum schema | What the snapshot contains |
+| --- | --- |
+| `1.29` | Approval requests awaiting their first session write, model checkpoints, turn decisions, provider timing records or saved reasoning effort updates. |
+| `1.30` | A pinned [skill or plugin catalog](skills.md#inspect-a-run-and-resume-approvals). Restore the same authorized sources and configuration. |
+| `1.31` | A [deadline renewal](running_agents.md#resume-in-another-process) the runner has accepted and linked to a specific checkpoint, or reasoning item IDs retained from client-managed session history. |
+
+If a custom handoff chooses the agent that requests approval, [declare its possible destinations](handoffs.md#restore-a-custom-handoff) so the SDK can find that agent when restoring the checkpoint.
 
 During a rolling upgrade, update the workers that read checkpoints before enabling new writers, or route checkpoints to compatible workers. For example, SDK `0.26.2` can read schema `1.22` from `0.26.1`, but every save with `0.26.2` writes schema `1.26`, even when you load and save an older checkpoint without changing any approvals. If you roll back to `0.26.1`, those workers cannot resume the newly saved checkpoints.

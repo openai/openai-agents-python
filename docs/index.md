@@ -25,6 +25,8 @@ Here are the main features of the SDK:
 -   **Agents as tools / Handoffs**: A powerful mechanism for coordinating and delegating work across multiple agents.
 -   **Guardrails**: Run input validation and safety checks in parallel with agent execution, and fail fast when checks do not pass.
 -   **Function tools**: Turn any Python function into a tool with automatic schema generation and Pydantic-powered validation.
+-   [**Skills and plugins**](skills.md) let agents discover reusable procedures and read supporting files.
+-   [**Live input**](running_agents.md#send-input-to-an-active-run) lets users add details or correct an active run, including from another process.
 -   **MCP server tool calling**: Built-in integration that exposes remote MCP tools to agents alongside function tools.
 -   **Sessions**: A persistent memory layer for maintaining working context within an agent loop.
 -   **Human in the loop**: Built-in mechanisms for involving humans during agent runs.

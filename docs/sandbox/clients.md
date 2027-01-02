@@ -248,6 +248,12 @@ Databricks sandboxes reach Azure storage through Unity Catalog on [ADLS Gen2](ht
 
 For more runnable examples, browse [examples/sandbox/](https://github.com/openai/openai-agents-python/tree/main/examples/sandbox) for local, coding, memory, handoff, and agent-composition patterns, and [examples/sandbox/extensions/](https://github.com/openai/openai-agents-python/tree/main/examples/sandbox/extensions) for hosted sandbox clients.
 
+### Blaxel Drives
+
+For persistent storage, use `BlaxelDriveMount` with `BlaxelDriveMountStrategy`. Drives are writable by default. Set `drive_read_only=True` on the mount to require read-only access. If the client can't enforce that mode, setup fails.
+
+Only a newly created sandbox whose identity the SDK can verify can acquire new Drive attachments. For an existing sandbox, the Drive, subdirectory, target path and access mode must already match. The SDK leaves borrowed attachments in place during cleanup. If creation encounters an existing name, reuse requires a manifest containing only Drive entries, without account provisioning or workspace snapshots. Choose an unused sandbox name for other configurations.
+
 ## External providers
 
 Applications can supply a sandbox client from a separately installed package through `SandboxRunConfig(client=...)`. See [Build a sandbox provider](custom-providers.md) for the authoring contract and a runnable external-package example.

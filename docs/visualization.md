@@ -21,6 +21,8 @@ You can generate an agent visualization using the `draw_graph` function. This fu
 - **Tools** are represented as green ellipses.
 - **Handoffs** are directed edges from one agent to another.
 
+For agents with [skills and plugins](skills.md), the graph includes the generated tools, such as `read_skill`, and MCP clients bound through plugins. Individual Markdown files don't appear as nodes.
+
 ### Example usage
 
 This script saves `agent_graph.png` in the working directory. It builds the graph without running the agents or starting the MCP server.
