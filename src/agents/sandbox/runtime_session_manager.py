@@ -9,9 +9,10 @@ import threading
 import unicodedata
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any, Generic, Literal, cast
 
@@ -50,17 +51,20 @@ from ._mount_security import (
     validate_manifest_mount_credential_boundaries,
 )
 from .capabilities import Capability
-from .entries import BaseEntry, Dir, Mount, resolve_workspace_path
+from .entries import BaseEntry, Dir, File, Mount, resolve_workspace_path
 from .manifest import Manifest
 from .sandbox_agent import SandboxAgent
 from .session.base_sandbox_session import BaseSandboxSession
 from .session.dependencies import Dependencies
+from .session.manifest_application import _ephemeral_entries
 from .session.sandbox_client import BaseSandboxClient
 from .session.sandbox_session import SandboxSession
 from .session.sandbox_session_state import SandboxSessionState
 from .snapshot import LocalSnapshot, NoopSnapshotSpec, RemoteSnapshot, SnapshotBase, SnapshotSpec
 from .snapshot_defaults import resolve_default_local_snapshot_spec
 from .types import User
+from .util.blocking_io import run_blocking_workspace_io
+from .util.tar_utils import UnsafeTarMemberError, _raise_if_windows_member_path
 from .workspace_paths import linux_mount_path_identity
 
 
@@ -216,6 +220,99 @@ class _SharedWorkspace:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     started: bool = False
     fork: SnapshotBase | None = None
+    # Only declarations and names observed at startup have deletion protection.
+    # A file created and removed between observations is indistinguishable from a new input.
+    initialized_paths: set[Path] | None = None
+    handoff_incomplete: bool = False
+
+    async def add_handoff_files(
+        self, archives: Iterable[_WorkspaceArchive], session: BaseSandboxSession, manifest: Manifest
+    ) -> None:
+        """Seed new inputs only when we know the history of this fresh shared root."""
+        from .sandboxes.unix_local import UnixLocalSandboxSession
+
+        assert isinstance(session, UnixLocalSandboxSession)
+        initialized = self.initialized_paths
+        runtime = list(_ephemeral_entries(manifest))
+        # Only Dir reapplies its children as part of the selected entry.
+        runtime_dirs = {path for path, entry in runtime if isinstance(entry, Dir)}
+        # A temporary destination can alias a durable name on a case- or normalization-
+        # insensitive volume even though the tar exclusion would use its exact spelling.
+        excluded = session._workspace_archive_exclusions()
+        temporary = {path for path, _ in runtime} | excluded
+        temporary_paths = {Path(_archive_name_key(p.as_posix())) for p in temporary}
+        temporary_names = {p.parts[0] for p in temporary_paths if p.parts}
+        live = set(await run_blocking_workspace_io(os.listdir, manifest.root))
+        reserved = {_archive_name_key(name) for name in live}
+        reserved.update(_archive_name_key(p.parts[0]) for p in initialized or () if p.parts)
+        additions: list[tuple[Path, File]] = []
+        for path, entry in manifest.iter_entries():
+            if (
+                entry.ephemeral
+                or isinstance(entry, Mount)
+                or any(parent in runtime_dirs for parent in path.parents)
+            ):
+                continue
+            if len(path.parts) != 1 or type(entry) is not File:
+                if initialized is not None and path in initialized:
+                    continue
+                # LocalDir copies files that are not individually listed in the manifest.
+                if type(entry) is File and len(path.parts) > 1:
+                    nested = Path(_archive_name_key(path.as_posix()))
+                    if any(session._workspace_relpaths_overlap(nested, p) for p in temporary_paths):
+                        raise UserError("Persistent and ephemeral shared UnixLocal inputs overlap.")
+                    if await run_blocking_workspace_io(session._has_handoff_file, path):
+                        continue
+                raise UserError(
+                    "A shared UnixLocal handoff can only add File entries at the workspace root. "
+                    "Declare other inputs on the routing agent or use a separate workspace."
+                )
+            key = _archive_name_key(path.name)
+            if Path() in excluded or key in temporary_names:
+                raise UserError("Persistent and ephemeral shared UnixLocal inputs overlap.")
+            dest = resolve_workspace_path(manifest.root, path)
+            if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+                raise UserError("A shared UnixLocal file input requires a regular file.")
+            if path.name in live or (initialized is not None and path in initialized):
+                # Keep live edits and preserve deletions of known inputs.
+                continue
+            # A live ancestor may have deleted files before delegation, and two absent
+            # spellings can refer to one deleted file on case-insensitive volumes.
+            if initialized is None or key in reserved:
+                raise UserError(
+                    "Cannot safely merge this persistent entry into a shared UnixLocal workspace. "
+                    "Declare it on the routing agent or use a separate workspace."
+                )
+            # A literal backslash in a POSIX Path would make the saved tar unrestorable.
+            try:
+                _raise_if_windows_member_path(path.name)
+            except UnsafeTarMemberError:
+                raise UserError(
+                    "A shared UnixLocal file name must be restorable from tar."
+                ) from None
+            additions.append((dest, entry))
+            reserved.add(key)
+
+        if not additions:
+            return
+        # Reserve local snapshot destinations and any parents that persist may need to create.
+        paths = {a.snapshot._path() for a in archives if isinstance(a.snapshot, LocalSnapshot)}
+        candidates = {_archive_name_key(dest.name): dest for dest, _ in additions}
+        for archive_entry in _archive_read_entries(paths):
+            candidate = candidates.get(_archive_name_key(archive_entry.name))
+            if candidate is not None and _same_archive_entry(candidate, archive_entry):
+                raise UserError("A shared UnixLocal file input conflicts with a snapshot path.")
+        # UnixLocal archives the root itself without following symlinks.
+        if await run_blocking_workspace_io(Path(manifest.root).is_symlink):
+            raise UserError("A shared UnixLocal handoff cannot add files to a symlink root.")
+        # Resolve every requested group before publishing any files in the caller's root.
+        prepared = [
+            (dest, entry, await session._handoff_group_id(entry)) for dest, entry in additions
+        ]
+        for dest, entry, gid in prepared:
+            session._install_handoff_file(dest, entry, gid)
+            # Only a published file can leave another manager with a partial handoff.
+            self.handoff_incomplete = True
 
 
 class _SandboxSessionResources:
@@ -285,7 +382,12 @@ class _SandboxSessionResources:
                 return state.manifest.root, state.snapshot
         return None
 
-    async def ensure_started(self, *, joining_live_workspace: bool = False) -> None:
+    async def ensure_started(
+        self,
+        *,
+        joining_live_workspace: bool = False,
+        handoff: Callable[[BaseSandboxSession, Manifest], Awaitable[None]] | None = None,
+    ) -> None:
         if self._started and await self._session.running():
             return
         if not self._owns_session:
@@ -307,12 +409,21 @@ class _SandboxSessionResources:
             _WorkspaceArchive.live(session).check_resume(self._resume_parents)
             _raise_if_stopped()
         if self.workspace is not None and self.workspace.started:
-            inner._workspace_join = "initialized"
+            inner._workspace_join = handoff if handoff is not None else "initialized"
         elif joining_live_workspace:
             inner._workspace_join = "live"
+        tracked = None
+        if self.workspace is not None and self.workspace.initialized_paths is not None:
+            from .sandboxes.unix_local import UnixLocalSandboxSession
+
+            assert isinstance(inner, UnixLocalSandboxSession)
+            tracked = inner
+            tracked._handoff_inputs = self.workspace.initialized_paths
         try:
             await session.start()
         finally:
+            if tracked is not None:
+                tracked._handoff_inputs = None
             inner._workspace_join = None
         self._started = True
 
@@ -344,7 +455,9 @@ class _SandboxSessionResources:
                     workspace = self.workspace
                     # Hooks can wait on a sibling. Serialize capture and publication only.
                     async with workspace.lock if workspace is not None else nullcontext():
-                        if _owner_cancelled():
+                        if _owner_cancelled() or (
+                            workspace is not None and workspace.handoff_incomplete
+                        ):
                             return
                         if needs_existing_fork:
                             if workspace is None or workspace.fork is None:
@@ -628,10 +741,11 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
         # A registered session is always released. Only expose it to memory once eligible.
         self._current_agent_id = agent_id if resources.can_persist else None
         shared = resources.shared_workspace
-        joining = shared is not None and any(
+        handoff = shared is not None and any(
             peer is not resources and peer._started and peer.shared_workspace == shared
             for peer in self._resources_by_agent.values()
         )
+        joining = handoff
         if shared is not None and not joining:
             for parent in self._parents:
                 if (
@@ -646,8 +760,28 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             resources.workspace = workspace
             # A custom root survives session deletion. Only the first participant restores it.
             async with workspace.lock:
-                await resources.ensure_started(joining_live_workspace=joining)
+                if workspace.handoff_incomplete:
+                    raise UserError("A previous shared UnixLocal handoff failed to start.")
+                track_inputs = not resources._started and bool(agent.handoffs)
+                manifest = resources.state.manifest
+                if track_inputs and not workspace.started and not joining:
+                    # Capture preexisting inputs before instrumented startup can delete them.
+                    workspace.initialized_paths = set()
+                    with suppress(FileNotFoundError):
+                        names = await run_blocking_workspace_io(os.listdir, manifest.root)
+                        workspace.initialized_paths.update(map(Path, names))
+                await resources.ensure_started(
+                    joining_live_workspace=joining,
+                    handoff=partial(workspace.add_handoff_files, self._archives())
+                    if handoff
+                    else None,
+                )
+                if track_inputs and workspace.initialized_paths is not None:
+                    names = await run_blocking_workspace_io(os.listdir, manifest.root)
+                    workspace.initialized_paths.update(map(Path, names))
+                    workspace.initialized_paths.update(path for path, _ in manifest.iter_entries())
                 workspace.started = True
+                workspace.handoff_incomplete = False
         else:
             await resources.ensure_started(joining_live_workspace=joining)
         self._current_agent_id = agent_id
@@ -925,12 +1059,21 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                 except BaseException as exc:
                     # Defer cancellation and process exits to run cleanup for every session.
                     cleanup_error = exc
+                # A rejected handoff must not seed a retry through this manager's router.
+                # An enclosing manager can still handle the rejection and save its own work.
+                incomplete_workspaces = {
+                    id(r.workspace)
+                    for r in self._resources_by_agent.values()
+                    if r.workspace is not None and r.workspace.started and not r._started
+                }
                 save = cleanup_error is None
                 for resources in list(self._resources_by_agent.values()):
                     try:
                         needs_existing_fork = resources in protected and not recoverable
                         await resources.cleanup(
-                            save=save and not (failed and needs_existing_fork),
+                            save=save
+                            and id(resources.workspace) not in incomplete_workspaces
+                            and not (failed and needs_existing_fork),
                             needs_existing_fork=needs_existing_fork,
                         )
                     except Exception as exc:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import grp
 import hashlib
 import io
 import json
@@ -27,7 +28,15 @@ from agents.sandbox import (
     SandboxRunConfig,
     resolve_snapshot,
 )
-from agents.sandbox.entries import BaseEntry, Dir, File
+from agents.sandbox.entries import (
+    BaseEntry,
+    Dir,
+    File,
+    InContainerMountStrategy,
+    LocalDir,
+    MountpointMountPattern,
+    S3Mount,
+)
 from agents.sandbox.errors import SnapshotPersistError, SnapshotRestoreError
 from agents.sandbox.materialization import MaterializationResult
 from agents.sandbox.runtime import SandboxRuntime
@@ -42,7 +51,7 @@ from agents.sandbox.session import (
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.sandbox_session import SandboxSession
 from agents.sandbox.snapshot import LocalSnapshot, NoopSnapshot, SnapshotBase
-from agents.sandbox.types import ExecResult, User
+from agents.sandbox.types import ExecResult, Group, Permissions, User
 from agents.testing import ModelStep, ScriptedModel, assistant_message
 from tests.test_computer_tool_lifecycle import FakeComputer
 from tests.test_responses import get_function_tool_call, get_handoff_tool_call
@@ -1264,6 +1273,387 @@ async def test_legacy_resume_replaces_original_agent_id_on_next_pause(
     assert isinstance(entries, dict) and set(entries) == {"worker"}
     assert isinstance(saved["session_state"], dict)
     assert saved["session_state"]["snapshot"] == payload["snapshot"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "nested",
+        "top_level",
+        "edited",
+        "local_dir",
+        "missing_child",
+        "restored",
+        "conflict",
+        "ancestor",
+        "alias",
+        "metadata",
+        "missing_group",
+        "temporary_alias",
+        "temporary_root",
+        "invalid_member",
+        "archive_name",
+        "mounted_root",
+        "root_alias",
+        "unicode_alias",
+        "subpath",
+    ],
+)
+async def test_shared_handoff_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, streamed: bool, case: str
+) -> None:
+    # Avoid a nested sandbox for entries applied through the ordinary manifest path.
+    async def metadata(entry: BaseEntry, session: BaseSandboxSession, dest: Path) -> None:
+        dest.chmod(entry.permissions.to_mode())
+
+    monkeypatch.setattr(BaseEntry, "_apply_metadata", metadata)
+    root = tmp_path / "workspace"
+    base = root if case == "archive_name" else tmp_path
+    archive = base / "work.tar"
+
+    def on_start(event: SandboxSessionEvent, session: BaseSandboxSession) -> None:
+        if (
+            event.op == "start"
+            and event.phase == "finish"
+            and session.state.manifest.root == str(root)
+            and "brief.txt" not in session.state.manifest.entries
+        ):
+            if case == "edited":
+                (root / "preexisting").unlink()
+                (root / "copied").unlink()
+            if case == "alias":
+                (root / "Brief.txt/note").unlink()
+                (root / "Brief.txt").rmdir()
+
+    client = UnixLocalSandboxClient(
+        inherit_host_environment=False,
+        instrumentation=Instrumentation(sinks=[CallbackSink(on_start, on_error="raise")]),
+    )
+
+    def config(name: str) -> RunConfig:
+        return RunConfig(
+            sandbox=SandboxRunConfig(
+                client=client,
+                snapshot=LocalSnapshot(id=name, base_path=base if name == "work" else tmp_path),
+            ),
+            tracing_disabled=True,
+        )
+
+    previous: dict[str | Path, BaseEntry] = {}
+    inputs: dict[str | Path, BaseEntry] = {"brief.txt": File(content=b"new input")}
+    expected = {"brief.txt": b"new input"}
+    if case == "missing_group":
+
+        def missing_group(name: str) -> grp.struct_group:
+            raise KeyError(name)
+
+        monkeypatch.setattr(grp, "getgrnam", missing_group)
+        inputs["second"] = File(content=b"second", group=Group(name="missing", users=[]))
+    if case == "metadata":
+        # Exercise named group selection without requiring a host group or changing ownership.
+        group_targets: list[os.stat_result] = []
+        chmod = os.fchmod
+
+        def lookup(name: str) -> grp.struct_group:
+            assert name == "team"
+            return grp.struct_group((name, "", 12345, []))
+
+        def assign_group(fd: int, uid: int, gid: int) -> None:
+            assert (uid, gid) == (-1, 12345)
+            group_targets.append(os.fstat(fd))
+
+        def fail_chmod(fd: int, mode: int) -> None:
+            assert os.path.samestat(group_targets[-1], os.fstat(fd))
+            assert mode == 0o640
+            raise OSError("metadata failed")
+
+        monkeypatch.setattr(grp, "getgrnam", lookup)
+        monkeypatch.setattr(os, "fchown", assign_group)
+        monkeypatch.setattr(os, "fchmod", fail_chmod)
+        inputs["brief.txt"] = File(
+            content=b"new input",
+            group=Group(name="team", users=[]),
+            permissions=Permissions.from_mode(0o640),
+        )
+        root.mkdir()
+        (root / "note").write_bytes(b"edited")
+        expected["note"] = b"edited"
+    if case == "root_alias":
+        (tmp_path / "target").mkdir()
+        root.symlink_to("target", target_is_directory=True)
+    # A rejected handoff must never activate a real mount.
+    apply_mount = AsyncMock(side_effect=AssertionError("Unexpected mount activation"))
+    if case == "mounted_root":
+        monkeypatch.setattr(S3Mount, "apply", apply_mount)
+        inputs["logical"] = S3Mount(
+            bucket="bucket",
+            mount_path=Path("."),
+            ephemeral=False,
+            mount_strategy=InContainerMountStrategy(pattern=MountpointMountPattern()),
+        )
+    if case == "archive_name":
+        inputs["work.tar"] = File(content=b"conflict")
+    if case == "invalid_member":
+        inputs[Path(r"reports\draft.txt")] = File(content=b"invalid")
+    if case == "temporary_root":
+        inputs["."] = LocalDir(ephemeral=True)
+    if case == "temporary_alias":
+        inputs["Brief.txt"] = File(content=b"temporary", ephemeral=True)
+    if case == "unicode_alias":
+        inputs["caf\u00e9"] = File(content=b"first")
+        inputs["cafe\u0301"] = File(content=b"second")
+    if case == "subpath":
+        inputs["scratch"] = File(content=b"temporary", ephemeral=True)
+        # LocalDir does not reapply separately declared descendants as ephemeral inputs.
+        inputs["data"] = LocalDir(ephemeral=True)
+        inputs["data/new/input.txt"] = File(content=b"nested")
+    if case in ("conflict", "alias"):
+        inputs = {"first": File(content=b"first"), **inputs}
+    if case == "alias":
+        previous["Brief.txt/note"] = File(content=b"initial")
+    if case in ("local_dir", "missing_child"):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "inputs").mkdir()
+        (tmp_path / "inputs/input.txt").write_bytes(b"initial")
+        previous["data"] = LocalDir(src=Path("inputs"))
+        child = "data/input.txt" if case == "local_dir" else "data/missing.txt"
+        inputs[child] = File(content=b"default")
+        expected["data/input.txt"] = b"edited"
+    if case == "edited":
+        previous = {"note": File(content=b"initial"), "deleted": File(content=b"initial")}
+        root.mkdir()
+        (root / "preexisting").touch()
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "inputs").mkdir()
+        (tmp_path / "inputs/copied").write_bytes(b"initial")
+        inputs["copied"] = File(content=b"default")
+        inputs["preexisting"] = File(content=b"default")
+        inputs.update(previous)
+        previous["."] = LocalDir(src=Path("inputs"))
+        inputs["created"] = File(content=b"default")
+        expected.update(note=b"edited", created=b"live")
+    if case == "restored":
+        seed = tmp_path / "seed"
+        seed.write_bytes(b"saved")
+        with tarfile.open(archive, "w") as saved:
+            saved.add(seed, arcname="note")
+        expected = {"note": b"edited"}
+        inputs["note"] = File(content=b"default")
+    if case in ("edited", "restored"):
+        inputs["scratch"] = File(content=b"temporary", ephemeral=True)
+
+    reads: list[dict[str, bytes]] = []
+
+    def observe(_: object) -> ModelStep:
+        if case == "metadata":
+            current = (root / "brief.txt").stat()
+            assert current.st_mode & 0o777 == 0o640
+            assert len(group_targets) == 2 and os.path.samestat(group_targets[-1], current)
+        reads.append(
+            {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+        )
+        return ModelStep(output=[assistant_message("done")])
+
+    worker = SandboxAgent(
+        name="worker",
+        default_manifest=Manifest(root=str(root), entries=inputs),
+        model=ScriptedModel([ModelStep.respond(observe)]),
+    )
+
+    def transfer(_: object) -> ModelStep:
+        if case in ("local_dir", "missing_child"):
+            assert (root / "data/input.txt").read_bytes() == b"initial"
+            (root / "data/input.txt").write_bytes(b"edited")
+        if case == "edited":
+            assert not (root / "preexisting").exists()
+            (root / "deleted").unlink()
+            (root / "created").write_bytes(b"live")
+        if case == "restored":
+            assert (root / "note").read_bytes() == b"saved"
+        if case in ("edited", "restored"):
+            (root / "note").write_bytes(b"edited")
+        if case == "conflict" and not (root / "brief.txt").exists():
+            (root / "brief.txt").mkdir()
+        return ModelStep(output=[get_handoff_tool_call(worker)])
+
+    router = SandboxAgent(
+        name="router",
+        default_manifest=Manifest(root=str(root), entries=previous),
+        handoffs=[worker],
+        model=ScriptedModel([ModelStep.respond(transfer)]),
+    )
+    agent, run_config = router, config("work")
+
+    def delegate(_: object) -> ModelStep:
+        if case == "ancestor":
+            (root / "brief.txt").unlink()
+        return ModelStep(output=[get_function_tool_call("ask", '{"input":"go"}', call_id="ask")])
+
+    if case != "top_level":
+        agent = SandboxAgent(
+            name="outer",
+            default_manifest=Manifest(root=str(root), entries=inputs)
+            if case == "ancestor"
+            else Manifest(root=str(tmp_path / "outer")),
+            tools=[
+                router.as_tool(
+                    "ask",
+                    "Ask.",
+                    run_config=run_config,
+                    failure_error_function=None,
+                    on_stream=(lambda _: None) if streamed else None,
+                )
+            ],
+            model=ScriptedModel([ModelStep.respond(delegate)]),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        if case != "ancestor":
+            run_config = config("outer")
+    rejected = case in (
+        "ancestor",
+        "alias",
+        "conflict",
+        "metadata",
+        "missing_group",
+        "subpath",
+        "missing_child",
+        "temporary_alias",
+        "temporary_root",
+        "invalid_member",
+        "archive_name",
+        "mounted_root",
+        "root_alias",
+        "unicode_alias",
+    )
+
+    async def run(prompt: str) -> None:
+        if streamed:
+            result = Runner.run_streamed(agent, prompt, run_config=run_config)
+            async for _ in result.stream_events():
+                pass
+            assert result.final_output == "done"
+        else:
+            assert (await Runner.run(agent, prompt, run_config=run_config)).final_output == "done"
+
+    error = "metadata failed" if case == "metadata" else "shared UnixLocal"
+    with pytest.raises(UserError, match=error) if rejected else nullcontext():
+        await run("go")
+    if rejected:
+        assert reads == []
+        if case == "missing_child":
+            assert (root / "data/input.txt").read_bytes() == b"edited"
+            assert not (root / "data/missing.txt").exists()
+            assert not (root / "brief.txt").exists()
+            assert not archive.exists()
+            return
+        if case == "mounted_root":
+            apply_mount.assert_not_called()
+        if case == "root_alias":
+            assert root.is_symlink()
+        if case not in ("ancestor", "conflict", "metadata", "missing_group"):
+            assert not list(root.iterdir())
+            assert not archive.exists()
+            return
+        if case == "ancestor":
+            assert not (root / "brief.txt").exists()
+            return
+        assert not archive.exists()
+        if case == "metadata":
+            assert list(root.iterdir()) == [root / "note"]
+            monkeypatch.setattr(os, "fchmod", chmod)
+        elif case == "missing_group":
+            assert not list(root.iterdir())
+            expected = {"brief.txt": b"corrected", "second": b"second"}
+            worker.default_manifest = Manifest(
+                root=str(root),
+                entries={name: File(content=data) for name, data in expected.items()},
+            )
+        else:
+            assert (root / "brief.txt").is_dir()
+            assert not (root / "first").exists()
+            (root / "brief.txt").rmdir()
+            expected["first"] = b"first"
+        # Retry without a partial file or archive suppressing the worker inputs.
+        assert isinstance(agent.model, ScriptedModel)
+        assert isinstance(router.model, ScriptedModel)
+        agent.model.enqueue(ModelStep.respond(delegate))
+        router.model.enqueue([get_handoff_tool_call(worker)])
+        await run("retry")
+
+    persisted = {}
+    with tarfile.open(archive) as saved:
+        for member in saved:
+            if member.isfile():
+                contents = saved.extractfile(member)
+                assert contents is not None
+                persisted[Path(member.name).as_posix()] = contents.read()
+                if case == "metadata" and Path(member.name).name == "brief.txt":
+                    assert member.mode & 0o777 == 0o640
+    visible = expected.copy()
+    if "scratch" in inputs:
+        visible["scratch"] = b"temporary"
+    assert (reads, persisted) == ([visible], expected)
+
+
+@pytest.mark.asyncio
+async def test_handled_handoff_rejection_preserves_nested_owner(tmp_path: Path) -> None:
+    root = tmp_path / "work"
+    config = RunConfig(
+        sandbox=SandboxRunConfig(
+            client=UnixLocalSandboxClient(inherit_host_environment=False),
+            snapshot=LocalSnapshot(id="work", base_path=tmp_path),
+        ),
+        tracing_disabled=True,
+    )
+    worker = SandboxAgent(
+        name="worker",
+        default_manifest=Manifest(root=str(root), entries={"data/input": File(content=b"input")}),
+        model=ScriptedModel([]),
+    )
+    router = SandboxAgent(
+        name="router",
+        default_manifest=Manifest(root=str(root)),
+        handoffs=[worker],
+        model=ScriptedModel([[get_handoff_tool_call(worker)]]),
+    )
+
+    def delegate(_: object) -> ModelStep:
+        (root / "note").write_bytes(b"edited")
+        return ModelStep(output=[get_function_tool_call("ask", '{"input":"go"}', call_id="ask")])
+
+    def resume(_: object) -> ModelStep:
+        assert not (tmp_path / "work.tar").exists()
+        assert not (root / "data").exists()
+        assert (root / "note").read_bytes() == b"edited"
+        (root / "note").write_bytes(b"continued")
+        return ModelStep(output=[assistant_message("done")])
+
+    owner = SandboxAgent(
+        name="owner",
+        default_manifest=Manifest(root=str(root)),
+        tools=[router.as_tool("ask", "Ask.", run_config=config)],
+        model=ScriptedModel([ModelStep.respond(delegate), ModelStep.respond(resume)]),
+    )
+    outer = SandboxAgent(
+        name="outer",
+        default_manifest=Manifest(root=str(tmp_path / "outer")),
+        tools=[owner.as_tool("join", "Join.", run_config=config, failure_error_function=None)],
+        model=ScriptedModel([[get_function_tool_call("join", '{"input":"go"}', call_id="join")]]),
+        tool_use_behavior="stop_on_first_tool",
+    )
+    outer_config = RunConfig(
+        sandbox=SandboxRunConfig(
+            client=UnixLocalSandboxClient(inherit_host_environment=False),
+            snapshot=LocalSnapshot(id="outer", base_path=tmp_path),
+        ),
+        tracing_disabled=True,
+    )
+    assert (await Runner.run(outer, "go", run_config=outer_config)).final_output == "done"
+    with tarfile.open(tmp_path / "work.tar") as saved:
+        note = saved.extractfile("./note")
+        assert note is not None and note.read() == b"continued"
 
 
 @pytest.mark.asyncio
