@@ -46,6 +46,7 @@ from ._run_state_agent_identity import (
     _build_agent_identity_map,
     _build_agent_map,
     _get_ambiguous_agent_ids,
+    _HandoffPath,
     _has_ambiguous_agent_owners,
     _has_legacy_hook_identity_ambiguity,
     _has_unsafe_declared_handoffs,
@@ -67,6 +68,7 @@ from ._tool_identity import (
     get_function_tool_lookup_key_for_tool,
     get_function_tool_namespace,
     get_function_tool_qualified_name,
+    get_mapping_or_attr,
     get_tool_approval_item_call_id,
     has_mcp_approval_policy,
     serialize_function_tool_lookup_key,
@@ -2947,9 +2949,10 @@ class RunState(Generic[TContext, TAgent]):
         Same-name agents that cannot be distinguished without those attributes are
         rejected. Older snapshots are rejected if hook state could have changed
         their identity ordering. Keep fixed handoff destinations unchanged. When model
-        settings can reorder namesakes, restoring approvals requires enough recorded
-        handoff evidence to identify one destination. Multiple possible destinations
-        or a custom callback can prevent restoration even with the original graph.
+        settings can reorder namesakes, restoring approvals or resuming the next model
+        turn requires enough recorded handoff evidence to identify one destination.
+        Multiple possible destinations or a custom callback can prevent restoration
+        even with the original graph.
         If your application can independently verify that an earlier custom handoff always
         selected one particular agent, you can supply a fixed `handoff()` to that agent with
         the same tool name in the restore graph. Do this only if fixed routing is also valid
@@ -3051,9 +3054,10 @@ class RunState(Generic[TContext, TAgent]):
         Same-name agents that cannot be distinguished without those attributes are
         rejected. Older snapshots are rejected if hook state could have changed
         their identity ordering. Keep fixed handoff destinations unchanged. When model
-        settings can reorder namesakes, restoring approvals requires enough recorded
-        handoff evidence to identify one destination. Multiple possible destinations
-        or a custom callback can prevent restoration even with the original graph.
+        settings can reorder namesakes, restoring approvals or resuming the next model
+        turn requires enough recorded handoff evidence to identify one destination.
+        Multiple possible destinations or a custom callback can prevent restoration
+        even with the original graph.
         If your application can independently verify that an earlier custom handoff always
         selected one particular agent, you can supply a fixed `handoff()` to that agent with
         the same tool name in the restore graph. Do this only if fixed routing is also valid
@@ -5315,6 +5319,70 @@ def _validate_run_state_schema_version(
     return schema_version
 
 
+def _restore_handoff_history(state: RunState[Any, Any], path: _HandoffPath) -> None:
+    """Recover sender references lost when a handoff filter deep-copied history."""
+
+    records = state._context._tool_invocations if state._context is not None else {}
+
+    def item_key(raw: Any) -> tuple[str, str] | None:
+        invocation = tool_invocation_call_id(raw)
+        if invocation is not None:
+            kind, call_id = invocation
+            if not call_id:
+                return None
+            # A provider call may be normalized before dispatch, such as apply_patch.
+            record = records.get(call_id)
+            return (record.invocation_type if record else kind), call_id
+        kind = get_mapping_or_attr(raw, "type")
+        item_id = get_mapping_or_attr(raw, "id")
+        if isinstance(kind, str) and isinstance(item_id, str) and item_id:
+            return kind, item_id
+        return None
+
+    # The executed path identifies the sender independently of item IDs. An ID
+    # reused by different namesakes cannot establish which one owns a copy.
+    senders: dict[tuple[str, str, str], Agent[Any] | None] = {}
+
+    def record_sender(sender: Agent[Any], key: tuple[str, str]) -> None:
+        ref = (sender.name, *key)
+        if senders.setdefault(ref, sender) is not sender:
+            senders[ref] = None
+
+    for response, sender in zip(state._model_responses, path.response_agents, strict=True):
+        for raw in response._ordered_output():
+            key = item_key(raw)
+            if key is not None:
+                record_sender(sender, key)
+                # A filter can replace a real message ID with the SDK placeholder.
+                # A placeholder can only identify the sole same-name message sender.
+                if key[0] == "message":
+                    record_sender(sender, ("message", FAKE_RESPONSES_ID))
+
+    for history in (state._generated_items, state._session_items):
+        for item in history:
+            if isinstance(item, HandoffOutputItem):
+                transfer_id = item.raw_item.get("call_id")
+                edge = path.transfers.get(transfer_id) if isinstance(transfer_id, str) else None
+                if edge:
+                    item.agent = item.source_agent = edge[0]
+                    item.target_agent = edge[1]
+                continue
+            if isinstance(item, (InputItem, ToolApprovalItem, MCPApprovalResponseItem)):
+                continue
+
+            # Model-produced outputs have their own item identity. Local results
+            # belong to the response that requested the tool.
+            key = item_key(item.raw_item)
+            if isinstance(item, ToolCallOutputItem) and (
+                key is None or (item.agent.name, *key) not in senders
+            ):
+                key = tool_output_identity(item.raw_item)
+            if key is not None:
+                owner = senders.get((item.agent.name, *key))
+                if owner is not None:
+                    item.agent = owner
+
+
 async def _build_run_state_from_json(
     initial_agent: Agent[Any],
     state_json: dict[str, Any],
@@ -5383,10 +5451,13 @@ async def _build_run_state_from_json(
     agent_map = _build_agent_map(initial_agent)
     tracker = state_json.get("tool_use_tracker", {})
     current_step_data = state_json.get("current_step")
-    transfers: dict[str, tuple[Agent[Any], Agent[Any]]] = {}
+    handoff_path: _HandoffPath | None = None
     model_groups = _model_order_groups(groups)
     if model_groups and (
-        (current_step_data and current_step_data.get("type") == "next_step_interruption")
+        (
+            current_step_data
+            and current_step_data.get("type") in ("next_step_interruption", "next_step_run_again")
+        )
         or state_json["context"].get("function_tool_approvals")
     ):
         restored_owners = _restore_handoff_identities(
@@ -5394,7 +5465,7 @@ async def _build_run_state_from_json(
         )
         if restored_owners is None:
             raise validation_error_factory(_AMBIGUOUS_HANDOFF_DESTINATION, UserError)
-        renamed, transfers = restored_owners
+        renamed, handoff_path = restored_owners
         # The runner hydrates this snapshot using the live graph on the next run.
         if renamed:
             tracker = {renamed.get(key, key): tools for key, tools in tracker.items()}
@@ -5688,28 +5759,8 @@ async def _build_run_state_from_json(
         serialized_session_items = []
         state._session_items = state._merge_generated_items_with_processed()
         session_source_indexes = list(range(len(state._session_items)))
-    if transfers:
-        # Copied handoff items can have lost their identity suffix. Restore both
-        # histories from the same path so a second save cannot assign a false key.
-        call_counts = Counter(
-            call.call_id
-            for response in state._model_responses
-            for call in response.output
-            if isinstance(call, ResponseFunctionToolCall)
-        )
-        for history in (state._generated_items, state._session_items):
-            for item in history:
-                if isinstance(item, HandoffCallItem):
-                    # An ignored sibling may share an ID with a later successful call.
-                    edge = transfers.get(item.raw_item.call_id)
-                    if edge and call_counts[item.raw_item.call_id] == 1:
-                        item.agent = edge[0]
-                elif isinstance(item, HandoffOutputItem):
-                    transfer_id = item.raw_item.get("call_id")
-                    edge = transfers.get(transfer_id) if isinstance(transfer_id, str) else None
-                    if edge:
-                        item.agent = item.source_agent = edge[0]
-                        item.target_agent = edge[1]
+    if handoff_path and handoff_path.transfers:
+        _restore_handoff_history(state, handoff_path)
 
     restored_session_indexes = {
         source_index: restored_index

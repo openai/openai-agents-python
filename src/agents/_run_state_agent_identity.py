@@ -681,13 +681,22 @@ def _model_order_groups(
     return [peers for peers in buckets.values() if len(peers) > 1]
 
 
+@dataclasses.dataclass
+class _HandoffPath:
+    transfers: dict[str, tuple[Agent[Any], Agent[Any]]]
+    response_agents: list[Agent[Any]]
+
+
 def _fixed_handoff_path(
     root: Agent[Any], saved: Mapping[str, Any], outputs: Mapping[str, Any], requests: set[str]
-) -> dict[str, tuple[Agent[Any], Agent[Any]]] | None:
+) -> _HandoffPath | None:
     """Follow executed transfers in response order, without invoking application callbacks."""
     transfers: dict[str, str] = {}
+    response_visits: list[int] = []
     invocations = saved["context"].get("tool_invocations", {})
     for response in saved.get("model_responses", []):
+        # A transfer changes the sender only for subsequent responses.
+        response_visits.append(len(transfers))
         for call in response.get("output", []):
             if call.get("type") != "function_call":
                 continue
@@ -754,7 +763,8 @@ def _fixed_handoff_path(
             return None
         path[call_id] = sender, target
         sender = target
-    return path
+    visits = [root, *(target for _, target in path.values())]
+    return _HandoffPath(path, [visits[visit] for visit in response_visits])
 
 
 def _restore_handoff_identities(
@@ -762,8 +772,8 @@ def _restore_handoff_identities(
     agents: dict[str, Agent[Any]],
     saved: Mapping[str, Any],
     groups: list[set[int]],
-) -> tuple[dict[str, str], dict[str, tuple[Agent[Any], Agent[Any]]]] | None:
-    """Resolve saved approval owners and translate tracker keys to the live graph."""
+) -> tuple[dict[str, str], _HandoffPath | None] | None:
+    """Resolve saved handoff and approval owners and translate tracker keys to the live graph."""
 
     def saved_key(ref: Any) -> str:
         return ref if isinstance(ref, str) else ref.get("identity", ref["name"])
@@ -781,7 +791,7 @@ def _restore_handoff_identities(
         keys = {live[peer] for peer in peers}
         candidates.update((key, peers.copy()) for key in keys & owners)
     if not candidates:
-        return {}, {}
+        return {}, None
 
     # An approved handoff commits before input filtering. Its output may move
     # into original_input while the request survives in the paused turn. Skipped
@@ -800,8 +810,8 @@ def _restore_handoff_identities(
     path = _fixed_handoff_path(root, saved, outputs, requests - results)
     if path is None:
         return None
-    destination = next(reversed(path.values()))[1] if path else root
-    visited = {id(target) for _, target in path.values()}
+    destination = next(reversed(path.transfers.values()))[1] if path.transfers else root
+    visited = {id(target) for _, target in path.transfers.values()}
     for saved_owner, choices in candidates.items():
         if saved_owner == current:
             choices.intersection_update({id(destination)})
@@ -831,7 +841,7 @@ def _restore_handoff_identities(
     # A filter that copies an item can lose its suffix. Only explicit identities
     # can bind earlier keys. The final owner comes from the path itself.
     for call_id, item in outputs.items():
-        source, target = path[call_id]
+        source, target = path.transfers[call_id]
         for field, agent in (("source_agent", source), ("target_agent", target)):
             identity = item[field].get("identity")
             if identity in candidates:
