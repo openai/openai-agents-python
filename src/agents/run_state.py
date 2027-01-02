@@ -2446,6 +2446,25 @@ class RunState(Generic[TContext, TAgent]):
             and _has_unsafe_declared_handoffs(self._starting_agent, agents)
         ):
             raise _UnresolvedComponentOwner(_AMBIGUOUS_DECLARED_HANDOFF)
+        if self._starting_agent is not None and _unresolved_skill_owner(
+            self._starting_agent, self._current_agent, agents
+        ):
+            raise _UnresolvedComponentOwner(
+                "RunState cannot identify the active skill or plugin owner in the agent graph. "
+                "Use declared targets with unique names before starting a persistable run."
+            )
+        agent_identity_keys_by_id = {id(agent): key for key, agent in agents.items()}
+        # An unlisted target falls back to its name, but its decisions are omitted.
+        # A shared wrapper may still carry a decision for the agent that owns that key.
+        if (
+            isinstance(self._current_step, NextStepInterruption)
+            and self._current_agent.name in agents
+            and id(self._current_agent) not in agent_identity_keys_by_id
+        ):
+            raise _UnresolvedComponentOwner(
+                "Cannot save an ambiguous handoff destination. Include the actual target "
+                "in the starting agent graph with a unique name before starting the run."
+            )
 
         approvals_dict = self._serialize_approvals()
         tool_invocations = self._serialize_tool_invocations()
@@ -2471,14 +2490,6 @@ class RunState(Generic[TContext, TAgent]):
         if hosted_mcp_approvals:
             context_entry["hosted_mcp_approvals"] = hosted_mcp_approvals
 
-        agent_identity_keys_by_id = {id(agent): key for key, agent in agents.items()}
-        if self._starting_agent is not None and _unresolved_skill_owner(
-            self._starting_agent, self._current_agent, agents
-        ):
-            raise _UnresolvedComponentOwner(
-                "RunState cannot identify the active skill or plugin owner in the agent graph. "
-                "Use declared targets with unique names before starting a persistable run."
-            )
         function_tool_approvals = self._serialize_function_tool_approvals(agent_identity_keys_by_id)
         if function_tool_approvals:
             context_entry["function_tool_approvals"] = function_tool_approvals
@@ -2939,6 +2950,10 @@ class RunState(Generic[TContext, TAgent]):
         settings can reorder namesakes, restoring approvals requires enough recorded
         handoff evidence to identify one destination. Multiple possible destinations
         or a custom callback can prevent restoration even with the original graph.
+        If your application can independently verify that an earlier custom handoff always
+        selected one particular agent, you can supply a fixed `handoff()` to that agent with
+        the same tool name in the restore graph. Do this only if fixed routing is also valid
+        for future turns. A saved name alone cannot establish which agent was selected.
         When a run is ready for its next model call, restoration
         also rejects a handoff destination distinguishable only by graph traversal order.
         Use unique names before starting new persistable runs. Renaming agents
@@ -3039,6 +3054,10 @@ class RunState(Generic[TContext, TAgent]):
         settings can reorder namesakes, restoring approvals requires enough recorded
         handoff evidence to identify one destination. Multiple possible destinations
         or a custom callback can prevent restoration even with the original graph.
+        If your application can independently verify that an earlier custom handoff always
+        selected one particular agent, you can supply a fixed `handoff()` to that agent with
+        the same tool name in the restore graph. Do this only if fixed routing is also valid
+        for future turns. A saved name alone cannot establish which agent was selected.
         When a run is ready for its next model call, restoration
         also rejects a handoff destination distinguishable only by graph traversal order.
         Use unique names before starting new persistable runs. Renaming agents

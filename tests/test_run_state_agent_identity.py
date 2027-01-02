@@ -887,6 +887,98 @@ class TestRunState:
         assert fresh.interruptions and calls == ["root"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("unlisted", [False, True])
+    async def test_approval_after_custom_router(self, unlisted: bool) -> None:
+        events: list[str] = []
+
+        def graph(*, fixed: bool = False) -> tuple[Agent[Any], Agent[Any]]:
+            a = _status_desk(events, "a", ModelSettings())
+            b = _status_desk(events, "b", ModelSettings())
+            a.model = "gpt-5.4-mini"
+            b.model = "gpt-5.6-luna"
+            router = Agent(
+                name="router",
+                handoffs=[
+                    handoff(a, tool_name_override="pick_a"),
+                    handoff(b, tool_name_override="pick_b"),
+                ],
+            )
+
+            async def choose(ctx: RunContextWrapper[Any], args: str) -> Agent[Any]:
+                events.append("route")
+                if unlisted:
+                    c = _status_desk(events, "c", ModelSettings())
+                    return Agent(name="router", handoffs=[handoff(c, tool_name_override="pick_a")])
+                return router
+
+            route = Handoff(
+                tool_name="route",
+                tool_description="Select a router.",
+                input_json_schema={"type": "object", "properties": {}},
+                on_invoke_handoff=choose,
+                agent_name="router",
+            )
+            if fixed:
+                route = handoff(router, tool_name_override="route")
+            return Agent(
+                name="root", handoffs=[route, handoff(router, tool_name_override="direct")]
+            ), a
+
+        root, a = graph()
+        wrapper: RunContextWrapper[Any] = RunContextWrapper(context={})
+        call = get_function_tool_call("check_status", "{}", call_id="check")
+        if unlisted:
+            # A prior decision can survive on the wrapper under the same provider call ID.
+            prior = await Runner.run(
+                a,
+                "prior",
+                context=wrapper,
+                run_config=RunConfig(model=ScriptedModel([[call]]), tracing_disabled=True),
+            )
+            wrapper.approve_tool(prior.interruptions[0])
+
+        config = RunConfig(
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("route", "{}", call_id="route")],
+                    [get_function_tool_call("pick_a", "{}", call_id="pick")],
+                    [call],
+                    [get_text_message("done")],
+                ]
+            ),
+            tracing_disabled=True,
+        )
+        state = (await Runner.run(root, "start", context=wrapper, run_config=config)).to_state()
+        (pending,) = state.get_interruptions()
+        if unlisted:
+            assert pending.agent is not a
+            state.reject(pending)
+            with pytest.raises(UserError, match="ambiguous handoff destination"):
+                state.to_json()
+            assert events == ["route"]
+            return
+
+        assert pending.agent is a
+        state.approve(pending)
+        saved = state.to_json()
+
+        def deserialize(data: Any) -> Any:
+            events.append("deserialize")
+            return data
+
+        with pytest.raises(UserError, match="ambiguous handoff destination"):
+            await RunState.from_json(graph()[0], saved, context_deserializer=deserialize)
+        assert events == ["route"]
+
+        # Only the application knows that this route always selected the listed router.
+        root, owner = graph(fixed=True)
+        restored = await RunState.from_json(root, saved)
+        result = await Runner.run(root, restored, run_config=config)
+        assert result.last_agent is owner
+        assert result.final_output == "done"
+        assert events == ["route", "a"]
+
+    @pytest.mark.asyncio
     async def test_unproven_approval_owner_rejected_before_restore(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
