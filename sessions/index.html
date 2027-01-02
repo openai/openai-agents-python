@@ -6249,6 +6249,11 @@
 </span><span id="__span-4-24"><a id="__codelineno-4-24" name="__codelineno-4-24" href="#__codelineno-4-24"></a><span class="p">)</span>
 </span></code></pre></div>
 <h2 id="memory-operations">Memory operations</h2>
+<div class="admonition warning">
+<p class="admonition-title">Wait for runs to finish before editing history</p>
+<p>The runner can save items in several batches during a run. If you call <code>clear_session()</code> after the runner saves the user's message, the runner can still append the answer to the empty history. If <code>pop_item()</code> removes a tool result, the corresponding tool call can remain in the history without its result.</p>
+<p>Coordinate runs and edits across all requests and workers that share the same session. For a streamed run, consume <code>result.stream_events()</code> to the end. If a run pauses for approval, wait for the resumed run to finish before editing the history.</p>
+</div>
 <h3 id="basic-operations">Basic operations</h3>
 <p>Sessions support several operations for managing conversation history:</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">SQLiteSession</span>
