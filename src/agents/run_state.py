@@ -303,6 +303,7 @@ _AMBIGUOUS_MCP_REJECTION = (
     "Cannot preserve a local MCP rejection for indistinguishable agents. "
     "Use unique agent names before starting a persistable run."
 )
+_INVALID_SIBLING_STORAGE = "Invalid sandbox checkpoint storage."
 _MISSING_HOSTED_MCP_SERVER = (
     "Cannot restore a pending hosted MCP approval. "
     "Provide a HostedMCPTool with the original server_label."
@@ -4207,7 +4208,12 @@ async def _deserialize_processed_response(
                 raw_receipt = entry.get("sibling_fork")
                 receipt = raw_receipt if isinstance(raw_receipt, Mapping) else {}
                 owner = receipt.get("owner")
-                optional = receipt.get("storage") == "retired"
+                # Durable and legacy checkpoints omit storage. Only explicit markers
+                # can identify a temporary copy or a pending cleanup.
+                storage = receipt.get("storage")
+                if "storage" in receipt and storage not in ("temporary", "retired"):
+                    raise validation_error_factory(_INVALID_SIBLING_STORAGE, UserError)
+                optional = storage == "retired"
                 if advanced_turn and optional:
                     # The delegate owns the next model call. Only the original static wrapper
                     # can supply the storage binding for the previous response.
@@ -6956,6 +6962,7 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
         _AMBIGUOUS_AGENT_OWNERS,
         _AMBIGUOUS_HANDOFF_DESTINATION,
         _AMBIGUOUS_MCP_REJECTION,
+        _INVALID_SIBLING_STORAGE,
         _MISSING_HOSTED_MCP_SERVER,
         _AMBIGUOUS_DECLARED_HANDOFF,
         "Invalid skill catalog schema version.",

@@ -2892,12 +2892,6 @@ async def test_sibling_remote_snapshot_resume(
         assert reads == {"beta": "beta"}
         return
 
-    if case == "aliases":
-        # Simulate filesystem equivalence on a different worker without creating links.
-        monkeypatch.setattr(
-            "agents.sandbox.runtime_session_manager._same_workspace", lambda *_: True
-        )
-
     async def finish() -> None:
         if streamed:
             result = Runner.run_streamed(agent, state, run_config=run_config)
@@ -2921,8 +2915,15 @@ async def test_sibling_remote_snapshot_resume(
             # A missing tool still owns its pending workspace until its output commits.
             agent.tools = agent.tools[1:]
             run_config.tool_not_found_behavior = "return_error_to_model"
-        with pytest.raises(UserError, match="same remote snapshot"):
-            await finish()
+        with monkeypatch.context() as patch:
+            if case == "aliases":
+                # Simulate another worker only for the failed attempts. Recovery
+                # uses the original worker's distinct roots and storage bindings.
+                patch.setattr(
+                    "agents.sandbox.runtime_session_manager._same_workspace", lambda *_: True
+                )
+            with pytest.raises(UserError, match="same remote snapshot"):
+                await finish()
         assert "synthetic-sentinel" not in caplog.text
         assert resumed == (["parent"] * (attempt + 1) if parent_store is not None else [])
         assert not reads

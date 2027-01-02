@@ -554,6 +554,7 @@ async def test_retry_keeps_latest_shared_save(
         "cleanup_error",
         "legacy_store",
         "legacy_state",
+        "unknown_storage",
     ],
 )
 async def test_retire_temporary_sibling_snapshot(
@@ -611,6 +612,11 @@ async def test_retire_temporary_sibling_snapshot(
     paused = await Runner.run(parent, "go", run_config=config)
     saved = paused.to_state().to_json()
     (private,) = store.contents.keys() - {"project", "other"}
+    if case == "unknown_storage":
+        saved["last_processed_response"]["functions"][0]["sibling_fork"]["storage"] = "future"
+        with pytest.raises(UserError, match="Invalid sandbox checkpoint storage"):
+            await RunState.from_json(parent, saved)
+        return
     if case == "legacy_state":
         # The previous revision of the PR wrote fallback receipts without a storage marker.
         receipt = saved["last_processed_response"]["functions"][0]["sibling_fork"]
@@ -684,6 +690,74 @@ async def test_local_temporary_snapshot_retirement(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(LocalSnapshot, "_path", lambda self: archive)
     await snapshot._retire_sibling_snapshot(Dependencies())
     archive.unlink.assert_called_once_with(missing_ok=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Shared workspace identity is Unix-only.")
+async def test_shared_remote_resume_with_distinct_dependency_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agents.sandbox import runtime_session_manager
+    from agents.sandbox.sandboxes.unix_local import UnixLocalSandboxSessionState
+
+    # Model a shared root and two aliases of the same store without opening a workspace.
+    monkeypatch.setattr(runtime_session_manager, "_same_workspace", lambda a, b: a == b)
+    store = _MemoryStore()
+    finished: list[str] = []
+
+    class Client(_FakeClient):
+        backend_id = "unix_local"
+
+        def __init__(self, session: _MemorySession) -> None:
+            self._dependencies = Dependencies().bind_value(session.name, store)
+            super().__init__(session)
+
+        def deserialize_session_state(
+            self, payload: dict[str, object]
+        ) -> UnixLocalSandboxSessionState:
+            return UnixLocalSandboxSessionState.model_validate(payload)
+
+    def worker(name: str) -> FunctionTool:
+        @tool(needs_approval=True)
+        def finish() -> str:
+            finished.append(name)
+            return name
+
+        session = _MemorySession(name)
+        manifest = Manifest(root="/shared")
+        snapshot = RemoteSnapshotSpec(client_dependency_key=name).build("project")
+        session.state = UnixLocalSandboxSessionState(manifest=manifest, snapshot=snapshot)
+        config = RunConfig(
+            sandbox=SandboxRunConfig(
+                client=Client(session), options={}, manifest=manifest, snapshot=snapshot
+            ),
+            tracing_disabled=True,
+        )
+        agent = SandboxAgent(
+            name=name,
+            tools=[finish],
+            tool_use_behavior="stop_on_first_tool",
+            model=ScriptedModel([[function_call("finish", {}, call_id=f"finish-{name}")]]),
+        )
+        return agent.as_tool(name, name, run_config=config, failure_error_function=None)
+
+    names = ["alpha", "beta"]
+    calls = [function_call(name, {"input": "go"}, call_id=name) for name in names]
+    parent = Agent(
+        name="parent",
+        tools=[worker(name) for name in names],
+        model=ScriptedModel([calls, [assistant_message("done")]]),
+    )
+    config = RunConfig(
+        tracing_disabled=True, tool_execution=ToolExecutionConfig(max_function_tool_concurrency=1)
+    )
+    result = await Runner.run(parent, "go", run_config=config)
+    state = await RunState.from_json(parent, result.to_state().to_json())
+    assert len(state.get_interruptions()) == 2
+    for item in state.get_interruptions():
+        state.approve(item)
+    assert (await Runner.run(parent, state, run_config=config)).final_output == "done"
+    assert finished == names
 
 
 @pytest.mark.asyncio

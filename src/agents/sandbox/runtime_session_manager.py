@@ -3036,7 +3036,11 @@ def _check_sibling_snapshot_sources(
             archive = _WorkspaceArchive.capture(snapshot, dependencies, root)
             peers = sources.setdefault(snapshot.id, [])
             for owner, peer in peers:
-                if owner == index or not archive.conflicts(peer):
+                if owner == index or not archive.same_source(peer):
+                    continue
+                # Dependency keys may alias one store. Only the recorded roots can
+                # establish sharing because paths may resolve differently on this worker.
+                if root is not None and root == peer.shared_root:
                     continue
                 manager = _active_manager.get()
                 if manager is not None:
