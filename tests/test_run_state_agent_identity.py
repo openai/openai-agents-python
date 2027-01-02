@@ -1,5 +1,6 @@
 """Agent graph identities and durable RunState ownership across save and restore."""
 
+import copy
 import json
 import threading
 from collections.abc import Mapping
@@ -12,6 +13,7 @@ from openai.types.shared.reasoning import Reasoning
 from agents import (
     Agent,
     Handoff,
+    HandoffInputData,
     ModelSettings,
     RunConfig,
     RunContextWrapper,
@@ -29,7 +31,7 @@ from agents._run_state_agent_identity import (
 from agents.decorators import tool
 from agents.extensions.handoff_filters import remove_all_tools
 from agents.guardrail import GuardrailFunctionOutput, OutputGuardrail, OutputGuardrailResult
-from agents.items import HandoffOutputItem, ModelResponse, ToolCallItem
+from agents.items import HandoffCallItem, HandoffOutputItem, ModelResponse, ToolCallItem
 from agents.models import get_default_model_settings
 from agents.sandbox import Manifest, SandboxAgent
 from agents.sandbox.capabilities.capability import Capability
@@ -48,7 +50,900 @@ class _IdentityCapability(Capability):
         super().__init__(type="identity", **cast(Any, {"setting": setting}))
 
 
+def _status_desk(calls: list[str], label: str, settings: ModelSettings) -> Agent[Any]:
+    @tool(needs_approval=True)
+    def check_status() -> str:
+        calls.append(label)
+        return label
+
+    return Agent(name="desk", tools=[check_status], model_settings=settings.to_json_dict())
+
+
 class TestRunState:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("explicit", "sticky"), [(True, True), (False, True), (False, False)])
+    async def test_restore_after_return_from_same_name_agent(
+        self, monkeypatch: pytest.MonkeyPatch, explicit: bool, sticky: bool
+    ) -> None:
+        calls: list[str] = []
+
+        def graph() -> tuple[Agent[Any], Agent[Any], Agent[Any]]:
+            @tool(needs_approval=True)
+            def confirm() -> str:
+                return "confirmed"
+
+            root = Agent(name="root", tools=[confirm])
+
+            def desk(label: str, settings: ModelSettings) -> Agent[Any]:
+                @tool(needs_approval=True)
+                def operate() -> str:
+                    calls.append(label)
+                    return label
+
+                return Agent(
+                    name="desk",
+                    handoffs=[root],
+                    tools=[operate],
+                    model_settings=settings.to_json_dict(),
+                )
+
+            if explicit:
+                a = desk("a", ModelSettings(temperature=0.1))
+                b = desk("b", ModelSettings(temperature=0.2))
+            else:
+                a = desk("a", get_default_model_settings())
+                b = desk("b", ModelSettings(reasoning=Reasoning(effort="low"), verbosity="low"))
+            root.handoffs = [
+                handoff(
+                    a,
+                    tool_name_override="select_a",
+                    input_filter=remove_all_tools if sticky and not explicit else None,
+                ),
+                handoff(b, tool_name_override="select_b"),
+            ]
+            return root, a, b
+
+        monkeypatch.setenv("OPENAI_DEFAULT_MODEL", "gpt-5.6-luna")
+        root, _, _ = graph()
+        steps = ["select_a", "transfer_to_root", "confirm", "select_b", "operate"]
+        if sticky:
+            steps.insert(1, "operate")
+        model = ScriptedModel(
+            [
+                [get_function_tool_call(name, "{}", call_id=f"call-{i}")]
+                for i, name in enumerate(steps)
+            ]
+        )
+        config = RunConfig(model=model, tracing_disabled=True)
+        paused = await Runner.run(root, "start", run_config=config)
+        if sticky:
+            state = paused.to_state()
+            state.approve(state.get_interruptions()[0], always_approve=True)
+            paused = await Runner.run(root, state, run_config=config)
+        assert paused.last_agent is root
+        saved = paused.to_state().to_string()
+
+        monkeypatch.delenv("OPENAI_DEFAULT_MODEL")
+        root, a, b = graph()
+        restored = await RunState.from_string(root, saved)
+        restored.approve(restored.get_interruptions()[0])
+        result = await Runner.run(root, restored, run_config=config)
+        assert result.last_agent is b
+        assert result.interruptions[0].agent is b
+        expected = ["a"] if sticky else []
+        assert calls == expected
+        state = result.to_state()
+        if sticky:
+            monkeypatch.setenv("OPENAI_DEFAULT_MODEL", "gpt-5.6-luna")
+        else:
+            # A only transferred control. Its earlier visit must survive B's approval and save.
+            edges = [item for item in result.new_items if isinstance(item, HandoffOutputItem)]
+            assert edges[0].target_agent is a and edges[1].source_agent is a
+            state.approve(state.get_interruptions()[0])
+        saved = state.to_string()
+        root, _, b = graph()
+        restored = await RunState.from_string(root, saved)
+        if sticky:
+            (pending,) = restored.get_interruptions()
+            assert pending.agent is b
+            restored.approve(pending)
+        result = await Runner.run(
+            root,
+            restored,
+            run_config=RunConfig(
+                model=ScriptedModel([[get_text_message("done")]]), tracing_disabled=True
+            ),
+        )
+        assert result.last_agent is b
+        assert calls == [*expected, "b"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("selected", "approve_first", "settings_case"),
+        [
+            ("a", False, "default"),
+            ("a", True, "default"),
+            ("b", False, "default"),
+            ("b", True, "explicit"),
+            ("a", True, "tie"),
+        ],
+    )
+    async def test_restore_dictionary_settings_across_default_change(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        selected: str,
+        approve_first: bool,
+        settings_case: str,
+    ) -> None:
+        calls: list[str] = []
+
+        def graph() -> tuple[Agent[Any], Agent[Any]]:
+            settings = (
+                ModelSettings(verbosity="low")
+                if settings_case == "explicit"
+                else get_default_model_settings()
+            )
+            a = _status_desk(calls, "a", settings)
+            other = ModelSettings(verbosity="low")
+            if settings_case != "tie":
+                other.reasoning = Reasoning(effort="low")
+            b = _status_desk(calls, "b", other)
+            root = Agent(
+                name="root",
+                handoffs=[
+                    handoff(
+                        a,
+                        tool_name_override="select_a",
+                        input_filter=remove_all_tools if approve_first else None,
+                        failure_error_function=lambda ctx, error: "Try again.",
+                    ),
+                    handoff(b, tool_name_override="select_b"),
+                    # The desk name excludes this route even after filtering.
+                    handoff(
+                        Agent(name="other"),
+                        tool_name_override=f"select_{selected}",
+                        is_enabled=lambda ctx, agent: False,
+                    ),
+                ],
+            )
+            if settings_case == "explicit":
+                # The same tool name has a different meaning on the next agent.
+                a.handoffs = [handoff(b, tool_name_override=f"select_{selected}")]
+                b.handoffs = [handoff(a, tool_name_override=f"select_{selected}")]
+            return root, a if selected == "a" else b
+
+        # Recreate the v0.30.0 settings and assert the key against its actual writer.
+        monkeypatch.setenv("OPENAI_DEFAULT_MODEL", "gpt-5.6-luna")
+        root, owner = graph()
+        route = get_function_tool_call(f"select_{selected}", "{}", call_id="route")
+        # The runner suppresses a completed duplicate even if the next desk offers that route.
+        repeated = [copy.deepcopy(route)] if settings_case == "explicit" else []
+        model = ScriptedModel(
+            [
+                [route],
+                [*repeated, get_function_tool_call("check_status", "{}", call_id="status")],
+                [get_text_message("done")],
+            ]
+        )
+        config = RunConfig(model=model, tracing_disabled=True)
+        paused = await Runner.run(root, "Check status", run_config=config)
+        assert paused.interruptions[0].agent is owner
+        state = paused.to_state()
+        if approve_first:
+            state.approve(state.get_interruptions()[0])
+        saved = state.to_json()
+        assert saved["$schemaVersion"] == "1.26"
+        assert saved["current_agent"].get("identity", "desk") == (
+            "desk#2" if selected == "a" or settings_case == "explicit" else "desk"
+        )
+
+        monkeypatch.delenv("OPENAI_DEFAULT_MODEL")
+        root, owner = graph()
+        root.handoffs.reverse()
+        restored = await RunState.from_json(root, saved)
+        assert restored.get_interruptions()[0].agent is owner
+        if not approve_first:
+            restored.approve(restored.get_interruptions()[0])
+        assert not calls
+        updated = restored.to_json()
+        current = updated["current_agent"]
+        saved_key = saved["current_agent"].get("identity", "desk")
+        assert (
+            updated["tool_use_tracker"][current.get("identity", "desk")]
+            == saved["tool_use_tracker"][saved_key]
+        )
+        if settings_case == "tie":
+            # Released readers require fresh consent for indistinguishable signatures.
+            assert "function_tool_approvals" not in updated["context"]
+            again = await Runner.run(root, restored, run_config=config)
+            assert not calls and again.interruptions[0].agent is owner
+            restored = again.to_state()
+            restored.approve(restored.get_interruptions()[0])
+        else:
+            assert updated["context"]["function_tool_approvals"][0]["agent"] == current
+        result = await Runner.run(root, restored, run_config=config)
+        assert calls == [selected]
+        assert result.last_agent is owner
+        assert result.final_output == "done"
+
+    @pytest.mark.asyncio
+    async def test_nested_approval_uses_restored_handoff_owner(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[str] = []
+        child_config = RunConfig(
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("select_a", "{}", call_id="select")],
+                    [get_function_tool_call("check_status", "{}", call_id="status")],
+                    [get_text_message("checked")],
+                ]
+            ),
+            tracing_disabled=True,
+        )
+
+        def graph() -> tuple[Agent[Any], Agent[Any]]:
+            a = _status_desk(calls, "a", get_default_model_settings())
+            b = _status_desk(
+                calls, "b", ModelSettings(reasoning=Reasoning(effort="low"), verbosity="low")
+            )
+            child = Agent(
+                name="root",
+                handoffs=[
+                    handoff(a, tool_name_override="select_a"),
+                    handoff(b, tool_name_override="select_b"),
+                ],
+            )
+            ask = child.as_tool(
+                tool_name="ask",
+                tool_description="Ask the desk.",
+                run_config=child_config,
+                failure_error_function=None,
+            )
+            return Agent(name="manager", tools=[ask]), a
+
+        monkeypatch.setenv("OPENAI_DEFAULT_MODEL", "gpt-5.6-luna")
+        root, _ = graph()
+        config = RunConfig(
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("ask", '{"input":"status"}', call_id="ask")],
+                    [get_text_message("done")],
+                ]
+            ),
+            tracing_disabled=True,
+        )
+        saved = (await Runner.run(root, "start", run_config=config)).to_state().to_json()
+        monkeypatch.delenv("OPENAI_DEFAULT_MODEL")
+        root, a = graph()
+        restored = await RunState.from_json(root, saved)
+        (pending,) = restored.get_interruptions()
+        assert pending.agent is a
+        restored.approve(pending)
+        restored = await RunState.from_string(root, restored.to_string())
+        result = await Runner.run(root, restored, run_config=config)
+        assert result.last_agent is root
+        assert result.final_output == "done"
+        assert calls == ["a"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("filter_last", [False, True])
+    async def test_copied_handoff_keeps_original_destination_on_resave(
+        self, monkeypatch: pytest.MonkeyPatch, filter_last: bool
+    ) -> None:
+        calls: list[str] = []
+
+        def copy_items(data: HandoffInputData) -> HandoffInputData:
+            return data.clone(new_items=copy.deepcopy(data.new_items))
+
+        def graph() -> tuple[Agent[Any], Agent[Any], Agent[Any]]:
+            a = _status_desk(calls, "a", get_default_model_settings())
+            b = _status_desk(
+                calls, "b", ModelSettings(reasoning=Reasoning(effort="low"), verbosity="low")
+            )
+            root = Agent(
+                name="root",
+                handoffs=[
+                    handoff(a, tool_name_override="select_a", input_filter=copy_items),
+                    handoff(
+                        b,
+                        tool_name_override="select_b",
+                        input_filter=remove_all_tools if filter_last else None,
+                    ),
+                ],
+            )
+            a.handoffs = [handoff(root, input_filter=copy_items)]
+            b.handoffs = [handoff(root, input_filter=copy_items)]
+            return root, a, b
+
+        monkeypatch.setenv("OPENAI_DEFAULT_MODEL", "gpt-5.6-luna")
+        model = ScriptedModel(
+            [
+                [get_function_tool_call(name, "{}", call_id=name)]
+                for name in ("select_a", "transfer_to_root", "select_b", "check_status")
+            ]
+        )
+        paused = await Runner.run(
+            graph()[0], "start", run_config=RunConfig(model=model, tracing_disabled=True)
+        )
+        state = paused.to_state()
+        state.approve(state.get_interruptions()[0])
+        saved = state.to_json()
+        # The copied first transfer lost its suffix. Its bare target looks like B.
+        assert saved["current_agent"] == {"name": "desk"}
+        monkeypatch.delenv("OPENAI_DEFAULT_MODEL")
+        root, a, b = graph()
+        restored = await RunState.from_json(root, saved)
+        assert restored.get_interruptions()[0].agent is b
+        updated = restored.to_json()
+        for key in ("generated_items", "session_items"):
+            transfers = [item for item in updated[key] if item["type"] == "handoff_output_item"]
+            if filter_last and key == "generated_items":
+                assert not transfers
+            else:
+                assert transfers[0]["target_agent"] == {"name": "desk"}
+        restored = await RunState.from_json(root, updated)
+        assert not calls
+        result = await Runner.run(
+            root,
+            restored,
+            run_config=RunConfig(
+                model=ScriptedModel([[get_text_message("done")]]), tracing_disabled=True
+            ),
+        )
+        first_transfer = next(
+            item for item in result.new_items if isinstance(item, HandoffOutputItem)
+        )
+        assert first_transfer.target_agent is a
+        back = next(
+            item
+            for item in result.new_items
+            if isinstance(item, HandoffCallItem) and item.raw_item.call_id == "transfer_to_root"
+        )
+        assert back.agent is a
+        assert result.last_agent is b
+        assert calls == ["b"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("first, last", [("a", "b"), ("b", "a")])
+    async def test_same_name_sender_selects_its_own_fixed_handoff(
+        self, first: str, last: str
+    ) -> None:
+        calls: list[str] = []
+
+        async def unavailable(ctx: RunContextWrapper[Any]) -> None:
+            calls.append("unavailable")
+            raise ValueError("Retry with another desk.")
+
+        def graph() -> tuple[Agent[Any], Agent[Any]]:
+            a = _status_desk(calls, "a", ModelSettings(temperature=0.1))
+            b = _status_desk(calls, "b", ModelSettings(temperature=0.2))
+            a.model = b.model = "gpt-4.1"
+            a.handoffs = [handoff(b, tool_name_override="switch_desk")]
+            b.handoffs = [handoff(a, tool_name_override="switch_desk")]
+            root = Agent(
+                name="root",
+                handoffs=[
+                    handoff(
+                        a,
+                        tool_name_override="try_desk",
+                        on_handoff=unavailable,
+                        failure_error_function=lambda ctx, error: "Try again.",
+                    ),
+                    handoff(a, tool_name_override="select_a"),
+                    handoff(b, tool_name_override="select_b"),
+                ],
+            )
+            return root, b if last == "b" else a
+
+        config = RunConfig(
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("try_desk", "{}", call_id="failed")],
+                    [get_function_tool_call(f"select_{first}", "{}", call_id="select")],
+                    [get_function_tool_call("switch_desk", "{}", call_id="switch")],
+                    [get_function_tool_call("check_status", "{}", call_id="check")],
+                    [get_text_message("done")],
+                ]
+            ),
+            tracing_disabled=True,
+        )
+        paused = await Runner.run(graph()[0], "start", run_config=config)
+        saved = paused.to_state().to_string()
+        root, owner = graph()
+        restored = await RunState.from_string(root, saved)
+        (pending,) = restored.get_interruptions()
+        assert pending.agent is owner
+        restored.approve(pending)
+        result = await Runner.run(root, restored, run_config=config)
+        assert result.last_agent is owner
+        assert calls == ["unavailable", last]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("origin", ["ignored", "previous_run", "filtered"])
+    async def test_repeated_handoff_id_requires_a_transfer_in_this_run(self, origin: str) -> None:
+        calls: list[str] = []
+
+        def graph() -> tuple[Agent[Any], Agent[Any], Agent[Any]]:
+            a = _status_desk(calls, "a", ModelSettings(temperature=0.1))
+            b = _status_desk(calls, "b", ModelSettings(temperature=0.2))
+            a.handoffs = [handoff(b, tool_name_override="switch")]
+            b.handoffs = [handoff(a, tool_name_override="switch")]
+            root = Agent(
+                name="root",
+                handoffs=[
+                    handoff(
+                        a,
+                        tool_name_override="pick",
+                        input_filter=remove_all_tools if origin == "filtered" else None,
+                    ),
+                    handoff(b, tool_name_override="switch"),
+                ],
+            )
+            return root, a, b
+
+        root, a, b = graph()
+        context: RunContextWrapper[dict[str, str]] = RunContextWrapper(context={})
+        switch = get_function_tool_call("switch", "{}", call_id="switch")
+        pick = get_function_tool_call("pick", "{}", call_id="pick")
+        history: list[Any] = []
+        if origin == "previous_run":
+            previous = await Runner.run(
+                root,
+                "first",
+                context=context,
+                run_config=RunConfig(
+                    model=ScriptedModel(
+                        [
+                            [get_function_tool_call("pick", "{}", call_id="first")],
+                            [switch],
+                            [get_text_message("done")],
+                        ]
+                    ),
+                    tracing_disabled=True,
+                ),
+            )
+            assert previous.last_agent is b
+            history = previous.to_input_list()
+            first_turn = [pick]
+        else:
+            first_turn = [pick, switch]
+
+        # An ignored sibling can execute later only if its result was filtered out.
+        config = RunConfig(
+            model=ScriptedModel(
+                [
+                    first_turn,
+                    [copy.deepcopy(switch)],
+                    [get_function_tool_call("check_status", "{}", call_id="status")],
+                    [get_text_message("done")],
+                ]
+            ),
+            tracing_disabled=True,
+        )
+        paused = await Runner.run(
+            root,
+            [*history, {"role": "user", "content": "next"}],
+            context=context,
+            run_config=config,
+        )
+        assert paused.last_agent is (b if origin == "filtered" else a)
+        state = paused.to_state()
+        state.approve(state.get_interruptions()[0])
+        root, a, b = graph()
+        restored = await RunState.from_json(root, state.to_json())
+        owner = b if origin == "filtered" else a
+        assert restored.get_interruptions()[0].agent is owner
+        result = await Runner.run(root, restored, run_config=config)
+        assert calls == ["b" if origin == "filtered" else "a"]
+        assert result.last_agent is owner
+
+    @pytest.mark.asyncio
+    async def test_sticky_approval_from_an_earlier_run_keeps_its_owner(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[str] = []
+
+        def graph() -> tuple[Agent[Any], Agent[Any], Agent[Any]]:
+            a = _status_desk(calls, "a", get_default_model_settings())
+            b = _status_desk(
+                calls, "b", ModelSettings(reasoning=Reasoning(effort="low"), verbosity="low")
+            )
+            root = Agent(
+                name="root",
+                handoffs=[
+                    handoff(a, tool_name_override="select_a"),
+                    handoff(b, tool_name_override="select_b"),
+                ],
+            )
+            return root, a, b
+
+        def config(label: str, turn: str) -> RunConfig:
+            return RunConfig(
+                model=ScriptedModel(
+                    [
+                        [get_function_tool_call(f"select_{label}", "{}", call_id=f"pick-{turn}")],
+                        [get_function_tool_call("check_status", "{}", call_id=f"check-{turn}")],
+                        [get_text_message("done")],
+                    ]
+                ),
+                tracing_disabled=True,
+            )
+
+        monkeypatch.setenv("OPENAI_DEFAULT_MODEL", "gpt-5.6-luna")
+        root, _, b = graph()
+        first = config("a", "one")
+        state = (await Runner.run(root, "first", run_config=first)).to_state()
+        state.approve(state.get_interruptions()[0], always_approve=True)
+        prior = await Runner.run(root, state, run_config=first)
+        second = config("b", "two")
+        paused = await Runner.run(
+            root,
+            prior.to_input_list() + [{"role": "user", "content": "second"}],
+            context=prior.context_wrapper,
+            run_config=second,
+        )
+        assert paused.interruptions[0].agent is b
+        saved = paused.to_state().to_json()
+
+        monkeypatch.delenv("OPENAI_DEFAULT_MODEL")
+        root, a, b = graph()
+        restored = await RunState.from_json(root, saved)
+        (pending,) = restored.get_interruptions()
+        assert pending.agent is b and calls == ["a"]
+        restored.approve(pending)
+        completed = await Runner.run(root, restored, run_config=second)
+        assert completed.last_agent is b and calls == ["a", "b"]
+        third = await Runner.run(
+            root,
+            completed.to_input_list() + [{"role": "user", "content": "third"}],
+            context=completed.context_wrapper,
+            run_config=config("a", "three"),
+        )
+        assert third.last_agent is a and third.final_output == "done"
+        assert calls == ["a", "b", "a"]
+
+    @pytest.mark.asyncio
+    async def test_separate_agent_tools_can_share_a_leaf_call_id(self) -> None:
+        calls: list[str] = []
+        children = [
+            RunConfig(
+                model=ScriptedModel(
+                    [
+                        [get_function_tool_call("check_status", "{}", call_id="same")],
+                        [get_text_message("checked")],
+                    ]
+                ),
+                tracing_disabled=True,
+            )
+            for _ in range(2)
+        ]
+
+        def graph() -> tuple[Agent[Any], Agent[Any], Agent[Any]]:
+            a = _status_desk(calls, "a", ModelSettings(temperature=0.1))
+            b = _status_desk(calls, "b", ModelSettings(temperature=0.2))
+            root = Agent(
+                name="manager",
+                tools=[
+                    a.as_tool("ask_a", "Ask A.", run_config=children[0]),
+                    b.as_tool("ask_b", "Ask B.", run_config=children[1]),
+                ],
+            )
+            return root, a, b
+
+        config = RunConfig(
+            model=ScriptedModel(
+                [
+                    [
+                        get_function_tool_call(
+                            f"ask_{name}", '{"input":"status"}', call_id=f"outer-{name}"
+                        )
+                        for name in ("a", "b")
+                    ],
+                    [get_text_message("done")],
+                ]
+            ),
+            tracing_disabled=True,
+        )
+        saved = (await Runner.run(graph()[0], "start", run_config=config)).to_state().to_json()
+        root, a, b = graph()
+        restored = await RunState.from_json(root, saved)
+        pending = restored.get_interruptions()
+        assert {id(item.agent) for item in pending} == {id(a), id(b)}
+        for item in pending:
+            if item.agent is b:
+                restored.approve(item)
+            else:
+                restored.reject(item)
+        restored = await RunState.from_string(root, restored.to_string())
+        result = await Runner.run(root, restored, run_config=config)
+        assert result.last_agent is root and result.final_output == "done"
+        assert calls == ["b"]
+
+    @pytest.mark.asyncio
+    async def test_approved_transfer_moved_into_input_history(self) -> None:
+        calls: list[str] = []
+
+        def flatten(data: HandoffInputData) -> HandoffInputData:
+            assert isinstance(data.input_history, tuple)
+            items = tuple(
+                item.to_input_item() for item in data.new_items if item.type != "tool_approval_item"
+            )
+            return data.clone(input_history=(*data.input_history, *items), new_items=())
+
+        def graph() -> tuple[Agent[Any], Agent[Any]]:
+            a = _status_desk(calls, "a", ModelSettings(temperature=0.1))
+            b = _status_desk(calls, "b", ModelSettings(temperature=0.2))
+            a.handoffs = [handoff(b, tool_name_override="switch", input_filter=flatten)]
+            b.handoffs = [handoff(a, tool_name_override="switch", input_filter=flatten)]
+            root = Agent(
+                name="root",
+                handoffs=[
+                    handoff(a, tool_name_override="pick", input_filter=flatten),
+                    handoff(b, tool_name_override="other", input_filter=flatten),
+                ],
+            )
+            return root, a
+
+        config = RunConfig(
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("pick", "{}", call_id="pick")],
+                    [get_function_tool_call("switch", "{}", call_id="to-b")],
+                    [
+                        get_function_tool_call("check_status", "{}", call_id="b"),
+                        get_function_tool_call("switch", "{}", call_id="back"),
+                    ],
+                    [get_function_tool_call("check_status", "{}", call_id="a")],
+                    [get_text_message("done")],
+                ]
+            ),
+            tracing_disabled=True,
+        )
+        root, a = graph()
+        state = (
+            await Runner.run(root, [{"role": "user", "content": "start"}], run_config=config)
+        ).to_state()
+        state.approve(state.get_interruptions()[0])
+        paused = await Runner.run(root, state, run_config=config)
+        assert paused.last_agent is a and calls == ["b"]
+        saved = paused.to_state()
+        saved.approve(saved.get_interruptions()[0])
+        root, a = graph()
+        restored = await RunState.from_json(root, saved.to_json())
+        result = await Runner.run(root, restored, run_config=config)
+        assert result.last_agent is a and calls == ["b", "a"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("shared_tool", [False, True])
+    async def test_sticky_approval_before_this_runs_first_handoff(
+        self, monkeypatch: pytest.MonkeyPatch, shared_tool: bool
+    ) -> None:
+        calls: list[str] = []
+
+        @tool(needs_approval=True)
+        def confirm() -> str:
+            calls.append("root")
+            return "ok"
+
+        def graph() -> tuple[Agent[Any], Agent[Any]]:
+            a = _status_desk(calls, "a", get_default_model_settings())
+            b = _status_desk(
+                calls, "b", ModelSettings(reasoning=Reasoning(effort="low"), verbosity="low")
+            )
+            if not shared_tool:
+                b.tools = []
+            return Agent(
+                name="root",
+                tools=[confirm],
+                handoffs=[
+                    handoff(a, tool_name_override="pick"),
+                    handoff(b, tool_name_override="other"),
+                ],
+            ), a
+
+        config = RunConfig(
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("pick", "{}", call_id="pick")],
+                    [get_function_tool_call("check_status", "{}", call_id="a")],
+                    [get_text_message("done")],
+                    [get_function_tool_call("confirm", "{}", call_id="confirm")],
+                    [get_function_tool_call("pick", "{}", call_id="again")],
+                    [get_function_tool_call("check_status", "{}", call_id="second")],
+                    [get_text_message("done")],
+                ]
+            ),
+            tracing_disabled=True,
+        )
+        monkeypatch.setenv("OPENAI_DEFAULT_MODEL", "gpt-5.6-luna")
+        root, _ = graph()
+        state = (await Runner.run(root, "start", run_config=config)).to_state()
+        state.approve(state.get_interruptions()[0], always_approve=True)
+        prior = await Runner.run(root, state, run_config=config)
+        paused = await Runner.run(
+            root,
+            prior.to_input_list() + [{"role": "user", "content": "next"}],
+            context=prior.context_wrapper,
+            run_config=config,
+        )
+        assert paused.last_agent is root
+        saved = paused.to_state().to_json()
+        monkeypatch.delenv("OPENAI_DEFAULT_MODEL")
+        root, a = graph()
+        if shared_tool:
+            # Input text alone cannot authorize a choice between the two owners.
+            with pytest.raises(UserError, match="ambiguous handoff destination"):
+                await RunState.from_json(root, saved)
+            assert calls == ["a"]
+            return
+        restored = await RunState.from_json(root, saved)
+        restored.approve(restored.get_interruptions()[0])
+        result = await Runner.run(root, restored, run_config=config)
+        assert result.last_agent is a and calls == ["a", "root", "a"]
+        assert not result.interruptions
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("same_target", "reuse"), [(True, False), (True, True), (False, False)]
+    )
+    async def test_conditional_child_routes_publish_approvals_only_on_success(
+        self, same_target: bool, reuse: bool
+    ) -> None:
+        calls: list[str] = []
+
+        @tool(needs_approval=True)
+        def confirm() -> str:
+            calls.append("root")
+            return "ok"
+
+        def graph() -> tuple[Agent[Any], Agent[Any]]:
+            a = _status_desk(calls, "a", ModelSettings(temperature=0.1))
+            b = _status_desk(calls, "b", ModelSettings(temperature=0.2))
+            child = Agent(
+                name="child",
+                handoffs=[
+                    handoff(a, tool_name_override="route", is_enabled=lambda ctx, agent: True),
+                    handoff(
+                        a if same_target else b,
+                        tool_name_override="route",
+                        tool_description_override="Alternative",
+                        is_enabled=lambda ctx, agent: False,
+                    ),
+                    handoff(b, tool_name_override="other"),
+                ],
+            )
+            child_config = RunConfig(
+                model=ScriptedModel(
+                    [
+                        [get_function_tool_call("route", "{}", call_id="route")],
+                        [get_function_tool_call("check_status", "{}", call_id="status")],
+                        [get_text_message("checked")],
+                    ]
+                ),
+                tracing_disabled=True,
+            )
+            ask = child.as_tool("ask", "Ask the desk.", run_config=child_config)
+            return Agent(name="root", tools=[confirm, ask]), a
+
+        config = RunConfig(
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("confirm", "{}", call_id="old")],
+                    [get_function_tool_call("ask", '{"input":"ok"}', call_id="ask")],
+                    [get_text_message("done")],
+                ]
+            ),
+            tracing_disabled=True,
+        )
+        root, _ = graph()
+        state = (await Runner.run(root, "start", context={}, run_config=config)).to_state()
+        (previous,) = state.get_interruptions()
+        state.approve(previous, always_approve=True)
+        paused = await Runner.run(root, state, run_config=config)
+        saved = paused.to_state().to_json()
+        root, a = graph()
+        wrapper: RunContextWrapper[Any] = RunContextWrapper(context={})
+        wrapper.usage.requests = 17
+
+        def rebuild_child(data: Mapping[str, Any]) -> Any:
+            # Another operation records a decision before the child finishes restoring.
+            if reuse:
+                wrapper.reject_tool(previous, rejection_message="keep")
+            return data
+
+        if same_target:
+            restored = await RunState.from_json(
+                root, saved, context_override=wrapper, context_deserializer=rebuild_child
+            )
+            if reuse:
+                assert restored._context is not wrapper
+                assert wrapper.get_rejection_message("confirm", "old") == "keep"
+                assert wrapper.usage.requests == 17
+            else:
+                assert restored._context is wrapper
+            (pending,) = restored.get_interruptions()
+            assert pending.agent is a
+            restored.approve(pending)
+            result = await Runner.run(root, restored, run_config=config)
+            assert result.last_agent is root and calls == ["root", "a"]
+            return
+
+        wrapper.reject_tool(previous, rejection_message="keep")
+        with pytest.raises(UserError, match="ambiguous handoff destination"):
+            await RunState.from_json(root, saved, context_override=wrapper)
+        follow_up = RunConfig(
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("confirm", "{}", call_id="new")],
+                    [get_text_message("done")],
+                ]
+            ),
+            tracing_disabled=True,
+        )
+        assert wrapper.usage.requests == 17
+        assert wrapper.get_rejection_message("confirm", "old") == "keep"
+        fresh = await Runner.run(root, "next", context=wrapper, run_config=follow_up)
+        assert fresh.interruptions and calls == ["root"]
+
+    @pytest.mark.asyncio
+    async def test_unproven_approval_owner_rejected_before_restore(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        events: list[str] = []
+
+        def graph() -> Agent[Any]:
+            a = _status_desk(events, "a", get_default_model_settings())
+            b = _status_desk(
+                events, "b", ModelSettings(reasoning=Reasoning(effort="low"), verbosity="low")
+            )
+
+            async def choose(ctx: RunContextWrapper[Any], args: str) -> Agent[Any]:
+                events.append("choose")
+                return a
+
+            route = Handoff(
+                tool_name="route",
+                tool_description="Select a desk.",
+                input_json_schema={"type": "object", "properties": {}},
+                on_invoke_handoff=choose,
+                agent_name="desk",
+            )
+            return Agent(
+                name="root",
+                handoffs=[
+                    route,
+                    handoff(a, tool_name_override="a"),
+                    handoff(b, tool_name_override="b"),
+                ],
+            )
+
+        monkeypatch.setenv("OPENAI_DEFAULT_MODEL", "gpt-5.6-luna")
+        model = ScriptedModel(
+            [
+                [get_function_tool_call("route", "{}", call_id="route")],
+                [get_function_tool_call("check_status", "{}", call_id="status")],
+            ]
+        )
+        result = await Runner.run(
+            graph(),
+            "Check status",
+            context={},
+            run_config=RunConfig(model=model, tracing_disabled=True),
+        )
+        state = result.to_state()
+        state.approve(state.get_interruptions()[0])
+        saved = state.to_string()
+
+        def deserialize(data: Any) -> Any:
+            events.append("deserialize")
+            return data
+
+        monkeypatch.delenv("OPENAI_DEFAULT_MODEL")
+        with pytest.raises(UserError, match="ambiguous handoff destination"):
+            await RunState.from_string(graph(), saved, context_deserializer=deserialize)
+        assert events == ["choose"]
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("source", "selected", "released_key"),
