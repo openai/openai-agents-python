@@ -221,6 +221,7 @@ from .run_internal.tool_use_tracker import (
 from .run_state import RunState
 from .sandbox.memory.rollouts import terminal_metadata_for_exception
 from .sandbox.runtime import SandboxRuntime
+from .sandbox.runtime_session_manager import _sibling_snapshot_cleanup
 from .skills._selection import skill_selection_scope
 from .skills._tracing import track_skill_deliveries
 from .tool import _computer_run_scope, _dispose_run_computers
@@ -708,7 +709,12 @@ class AgentRunner:
         result: RunResult | None = None
         # Mask caller tracing before any run-owned preparation or cleanup can execute.
         try:
-            async with contextlib.AsyncExitStack() as trace_stack:
+            async with (
+                _sibling_snapshot_cleanup(
+                    input if isinstance(input, RunState) else None, run_config
+                ),
+                contextlib.AsyncExitStack() as trace_stack,
+            ):
                 failed = True
                 try:
                     if run_config.tracing_disabled:
@@ -2151,6 +2157,8 @@ class AgentRunner:
                                         error_handlers=error_handlers,
                                         agent_span=current_span,
                                         on_response_accepted=_commit_server_response,
+                                        retry_deferred_input=resuming_continuation
+                                        and bool(pending_input_admission_items),
                                         remote_consumer=input_queue
                                         if isinstance(input_queue, RemoteConsumer)
                                         else None,
@@ -2279,6 +2287,8 @@ class AgentRunner:
                                 error_handlers=error_handlers,
                                 agent_span=current_span,
                                 on_response_accepted=_commit_server_response,
+                                retry_deferred_input=resuming_continuation
+                                and bool(pending_input_admission_items),
                                 remote_consumer=input_queue
                                 if isinstance(input_queue, RemoteConsumer)
                                 else None,
@@ -3489,7 +3499,15 @@ class AgentRunner:
 
         async def run_loop() -> None:
             try:
-                await run_body()
+                async with _sibling_snapshot_cleanup(
+                    run_state,
+                    run_config,
+                    succeeded=lambda: (
+                        streamed_result._stored_exception is None
+                        and streamed_result._cancel_mode != "immediate"
+                    ),
+                ):
+                    await run_body()
             except BaseException as error:
                 streamed_result._finalize_run_loop_failure(error)
                 raise

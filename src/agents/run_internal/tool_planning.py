@@ -627,6 +627,8 @@ class ToolExecutionPlan:
     approved_mcp_responses: list[RunItem] = _dc.field(default_factory=list)
     mcp_requests_with_callback: list[ToolRunMCPApprovalRequest] = _dc.field(default_factory=list)
 
+    deferred_agent_tools: list[ToolRunFunction] = _dc.field(default_factory=list)
+
     @property
     def has_interruptions(self) -> bool:
         return bool(self.pending_interruptions)
@@ -950,6 +952,7 @@ async def _select_function_tool_runs_for_resume(
     ],
     pending_interruption_adder: Callable[[ToolApprovalItem], None],
     pending_item_builder: Callable[[ToolRunFunction], ToolApprovalItem],
+    deferred_agent_tools: list[ToolRunFunction] | None = None,
 ) -> list[ToolRunFunction]:
     """Filter function tool runs during resume, honoring approvals and outputs."""
     selected: list[ToolRunFunction] = []
@@ -1005,6 +1008,8 @@ async def _select_function_tool_runs_for_resume(
         run._approval_evaluation = None
         pending_item = existing_pending if existing_pending is not None else current_item
         pending_interruption_adder(_issued_approval(context_wrapper, pending_item))
+        if deferred_agent_tools is not None and run.function_tool._is_agent_tool:
+            deferred_agent_tools.append(run)
 
     return selected
 
@@ -1012,6 +1017,7 @@ async def _select_function_tool_runs_for_resume(
 async def _execute_tool_plan(
     *,
     plan: ToolExecutionPlan,
+    retryable: bool = False,
     bindings: AgentBindings[Any],
     hooks,
     context_wrapper: RunContextWrapper[Any],
@@ -1044,7 +1050,7 @@ async def _execute_tool_plan(
         )
     )
     if parallel:
-        sibling_category_failure = asyncio.Event()
+        sibling_failure_type: type[BaseException] | None = None
         native_category_failure = asyncio.Event()
         native_tasks: set[asyncio.Task[Any]] = set()
         cancelled_native_tasks: set[asyncio.Task[Any]] = set()
@@ -1091,7 +1097,8 @@ async def _execute_tool_plan(
                 native_tasks.discard(task)
 
         def on_category_failure(error: BaseException) -> None:
-            sibling_category_failure.set()
+            nonlocal sibling_failure_type
+            sibling_failure_type = type(error)
             native_category_failure.set()
             if on_tool_error_selected is not None:
                 on_tool_error_selected()
@@ -1109,12 +1116,14 @@ async def _execute_tool_plan(
             execute_function_tool_calls(
                 bindings=bindings,
                 tool_runs=plan.function_runs,
+                deferred_agent_tools=plan.deferred_agent_tools,
+                retryable=retryable,
                 hooks=hooks,
                 context_wrapper=context_wrapper,
                 config=run_config,
                 isolate_parallel_failures=isolate_function_tool_failures,
                 on_tool_error_selected=on_function_error_selected,
-                sibling_category_failure=sibling_category_failure,
+                sibling_category_failure=lambda: sibling_failure_type,
                 tool_output_committer=tool_output_committer,
                 tool_input_guardrail_results=tool_input_guardrail_results,
                 tool_output_guardrail_results=tool_output_guardrail_results,
@@ -1192,6 +1201,8 @@ async def _execute_tool_plan(
         ) = await execute_function_tool_calls(
             bindings=bindings,
             tool_runs=plan.function_runs,
+            deferred_agent_tools=plan.deferred_agent_tools,
+            retryable=retryable,
             hooks=hooks,
             context_wrapper=context_wrapper,
             config=run_config,

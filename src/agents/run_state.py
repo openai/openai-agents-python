@@ -303,6 +303,7 @@ _AMBIGUOUS_MCP_REJECTION = (
     "Cannot preserve a local MCP rejection for indistinguishable agents. "
     "Use unique agent names before starting a persistable run."
 )
+_INVALID_SIBLING_STORAGE = "Invalid sandbox checkpoint storage."
 _MISSING_HOSTED_MCP_SERVER = (
     "Cannot restore a pending hosted MCP approval. "
     "Provide a HostedMCPTool with the original server_label."
@@ -372,7 +373,7 @@ SCHEMA_VERSION_SUMMARIES: dict[str, str] = {
     "1.28": "Records MCP omissions, accepted tool results and pending compaction row IDs.",
     "1.29": "Saves provider items, effort, checkpoints, turn decisions and unpublished approvals.",
     "1.30": "Binds versioned and same-name skill owners to their original catalog.",
-    "1.31": "Binds deadline renewals and preserves session reasoning IDs for replay.",
+    "1.31": "Preserves deadline renewals, session reasoning IDs, and shared sibling sandbox forks.",
 }
 SUPPORTED_SCHEMA_VERSIONS = frozenset(SCHEMA_VERSION_SUMMARIES)
 
@@ -955,7 +956,7 @@ class RunState(Generic[TContext, TAgent]):
     MCP approvals or status-only patch results. Provider items, saved effort updates,
     checkpoints, turn decisions and approvals awaiting their first Session save require 1.29.
     Pinned skill catalogs require schema 1.30.
-    An admitted deadline renewal or session reasoning ID ownership requires 1.31.
+    Deadline renewals, session reasoning IDs and shared sibling sandbox forks require 1.31.
     Use a worker that supports the highest version needed by this run or any nested run.
     Restoring a pending local MCP approval requires a fresh decision. Use unique agent
     names so that the SDK can preserve rejections across restoration.
@@ -2396,7 +2397,7 @@ class RunState(Generic[TContext, TAgent]):
         row IDs need 1.28. Provider items, saved effort updates, checkpoints, turn
         decisions and approvals awaiting their first Session save need 1.29.
         Pinned skill catalogs require schema 1.30.
-        An admitted deadline renewal or session reasoning ID ownership requires 1.31.
+        Deadline renewals, session reasoning IDs and shared sibling sandbox forks require 1.31.
         No format records who must finish a failed opt-in response or what
         results that response still owes. If the state needs that information,
         keep the in-memory RunState for retry or inspection.
@@ -2594,6 +2595,7 @@ class RunState(Generic[TContext, TAgent]):
         )
         if (
             has_catalog
+            or _has_sibling_forks(result)
             or "session_reasoning_item_ids" in result
             or has_provider_items
             or policy_agents
@@ -2660,6 +2662,7 @@ class RunState(Generic[TContext, TAgent]):
             parent_state=self,
             function_entries=action_groups.get("functions", []),
             function_runs=processed_response.functions,
+            agent_identity_keys_by_id=agent_identity_keys_by_id,
             scope_id=self._agent_tool_state_scope_id,
             context_serializer=context_serializer,
             strict_context=strict_context,
@@ -3585,11 +3588,26 @@ def _validate_nested_checkpoint(functions: Sequence[ToolRunFunction], scope_id: 
             )
 
 
+def _retirement_source(state: RunState[Any, Any], tool: FunctionTool) -> Agent[Any] | None:
+    """Find the previous response owner without invoking tool discovery on a handoff."""
+    root = state._starting_agent
+    if root is None or tool.is_enabled is not True:
+        return None
+    sources = [agent for agent in _iter_agent_graph(root) if any(t is tool for t in agent.tools)]
+    if len(sources) != 1:
+        return None
+    ambiguous = _get_ambiguous_agent_ids(root)
+    if id(sources[0]) in ambiguous or id(tool._agent_instance) in ambiguous:
+        return None
+    return sources[0]
+
+
 def _serialize_pending_nested_agent_tool_runs(
     *,
     parent_state: RunState[Any, Any],
     function_entries: Sequence[dict[str, Any]],
     function_runs: Sequence[Any],
+    agent_identity_keys_by_id: Mapping[int, str] | None = None,
     scope_id: str | None = None,
     context_serializer: ContextSerializer | None = None,
     strict_context: bool = False,
@@ -3607,6 +3625,19 @@ def _serialize_pending_nested_agent_tool_runs(
 
     _validate_nested_checkpoint(function_runs, scope_id)
     for entry, function_run in zip(function_entries, function_runs, strict=False):
+        if receipt := getattr(function_run, "_sibling_fork", None):
+            # A completed producer has no nested RunState to identify its workspace owner.
+            agent = function_run.function_tool._agent_instance
+            owner = (agent_identity_keys_by_id or {}).get(id(agent))
+            if receipt.get("storage") == "retired":
+                source = _retirement_source(parent_state, function_run.function_tool)
+                source_key = (agent_identity_keys_by_id or {}).get(id(source))
+                if owner is not None and source_key is not None:
+                    entry["sibling_fork"] = dict(receipt, owner=owner, source=source_key)
+            elif owner is not None:
+                entry["sibling_fork"] = dict(receipt, owner=owner)
+            else:
+                raise _UnresolvedComponentOwner("Cannot identify the nested sandbox agent tool.")
         tool_call = getattr(function_run, "tool_call", None)
         if not isinstance(tool_call, ResponseFunctionToolCall):
             continue
@@ -3974,6 +4005,7 @@ async def _deserialize_processed_response(
     agent_map: dict[str, Agent[Any]],
     *,
     agent_identity_map: Mapping[str, Agent[Any]] | None = None,
+    advanced_turn: bool = False,
     scope_id: str | None = None,
     context_deserializer: ContextDeserializer | None = None,
     staged_contexts: _StagedContexts | None = None,
@@ -4172,8 +4204,46 @@ async def _deserialize_processed_response(
                     continue
                 tool_name = _resolve_function_tool_name(entry)
                 function_tool = tools_map.get(tool_name) if tool_name else None
-                if function_tool is None:
-                    if any(_protected_run_states(entry.get("agent_run_state"))):
+                has_fork = "sibling_fork" in entry
+                raw_receipt = entry.get("sibling_fork")
+                receipt = raw_receipt if isinstance(raw_receipt, Mapping) else {}
+                owner = receipt.get("owner")
+                # Durable and legacy checkpoints omit storage. Only explicit markers
+                # can identify a temporary copy or a pending cleanup.
+                storage = receipt.get("storage")
+                if "storage" in receipt and storage not in ("temporary", "retired"):
+                    raise validation_error_factory(_INVALID_SIBLING_STORAGE, UserError)
+                optional = storage == "retired"
+                if advanced_turn and optional:
+                    # The delegate owns the next model call. Only the original static wrapper
+                    # can supply the storage binding for the previous response.
+                    source_key = receipt.get("source")
+                    source = (
+                        agent_identity_map.get(source_key)
+                        if agent_identity_map is not None and isinstance(source_key, str)
+                        else None
+                    )
+                    matches = [
+                        candidate
+                        for candidate in (source.tools if source is not None else ())
+                        if isinstance(candidate, FunctionTool)
+                        and candidate.is_enabled is True
+                        and get_function_tool_lookup_key_for_tool(candidate) == tool_name
+                    ]
+                    function_tool = matches[0] if len(matches) == 1 else None
+                if function_tool is None or (
+                    has_fork
+                    and (
+                        not function_tool._is_agent_tool
+                        or not isinstance(owner, str)
+                        or agent_identity_map is None
+                        or agent_identity_map.get(owner) is not function_tool._agent_instance
+                    )
+                ):
+                    # A retired copy no longer supplies a checkpoint or competes for publication.
+                    if (has_fork and not optional) or any(
+                        _protected_run_states(entry.get("agent_run_state"))
+                    ):
                         raise validation_error_factory(
                             "Cannot restore a protected nested agent tool. Provide the matching "
                             "tool on the parent when loading the state, or retry the original "
@@ -4192,7 +4262,7 @@ async def _deserialize_processed_response(
                         tool_call_data, by_name=True
                     )
                 except Exception:
-                    if any(_protected_run_states(entry.get("agent_run_state"))):
+                    if has_fork or any(_protected_run_states(entry.get("agent_run_state"))):
                         raise
                     continue
                 _ensure_restored_tool_call_allowed(
@@ -4209,6 +4279,7 @@ async def _deserialize_processed_response(
                         action=ToolRunFunction(
                             tool_call=tool_call,
                             function_tool=function_tool,
+                            _sibling_fork=dict(entry.get("sibling_fork", {})),
                         ),
                         nested_agent_run_state_data=(
                             nested_state_data if isinstance(nested_state_data, Mapping) else None
@@ -5040,10 +5111,23 @@ def _approval_defaults(data: Mapping[str, Any]) -> Iterator[object]:
                 yield decision["default_decision"]
 
 
+def _has_sibling_forks(saved: Mapping[str, Any]) -> bool:
+    processed = saved.get("last_processed_response")
+    return (
+        isinstance(processed, Mapping)
+        and isinstance(processed.get("functions"), list)
+        and any(
+            isinstance(entry, Mapping) and "sibling_fork" in entry
+            for entry in processed["functions"]
+        )
+    )
+
+
 def _requires_schema_1_31(saved: Mapping[str, Any]) -> bool:
     step = saved.get("current_step")
     return (
         "session_reasoning_item_ids" in saved
+        or _has_sibling_forks(saved)
         or (isinstance(step, Mapping) and "renewal_input_id" in step)
         or any(
             child.get("$schemaVersion") == RENEWAL_SCHEMA_VERSION
@@ -5174,7 +5258,7 @@ def _validate_saved_run_state_versions(
             )
         if _requires_schema_1_31(saved) and schema < (1, 31):
             raise validation_error_factory(
-                "Run state renewal bindings or session reasoning IDs require schema 1.31 or later.",
+                "Renewals, reasoning IDs and sibling forks require schema 1.31 or later.",
                 UserError,
             )
         if has_provider_items and schema < (1, 29):
@@ -5556,6 +5640,9 @@ async def _build_run_state_from_json(
             state._context,
             agent_map,
             agent_identity_map=agent_identity_map,
+            advanced_turn=bool(
+                current_step_data and current_step_data.get("type") == "next_step_run_again"
+            ),
             scope_id=state._agent_tool_state_scope_id,
             context_deserializer=context_deserializer,
             staged_contexts=staged_contexts,
@@ -6875,6 +6962,7 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
         _AMBIGUOUS_AGENT_OWNERS,
         _AMBIGUOUS_HANDOFF_DESTINATION,
         _AMBIGUOUS_MCP_REJECTION,
+        _INVALID_SIBLING_STORAGE,
         _MISSING_HOSTED_MCP_SERVER,
         _AMBIGUOUS_DECLARED_HANDOFF,
         "Invalid skill catalog schema version.",
@@ -6889,7 +6977,7 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
         "Run state handoff input guardrail marker is invalid",
         "Run state approval default requires schema 1.26 or later.",
         "Run state provider items require schema 1.29 or later.",
-        "Run state renewal bindings or session reasoning IDs require schema 1.31 or later.",
+        "Renewals, reasoning IDs and sibling forks require schema 1.31 or later.",
         "Run state approval default must be a boolean.",
         "Cannot restore a protected nested agent tool. Provide the matching "
         "tool on the parent when loading the state, or retry the original in-memory state.",

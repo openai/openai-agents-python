@@ -1348,6 +1348,9 @@ async def execute_tools_and_side_effects(
             local_shell_results,
         ) = await _execute_tool_plan(
             plan=plan,
+            # A fully deferred server response is retained only after a tool error.
+            retryable=_accepted_response_checkpoint() is not None
+            or on_uncommitted_tool_error is not None,
             bindings=bindings,
             hooks=hooks,
             context_wrapper=context_wrapper,
@@ -2249,6 +2252,8 @@ async def resolve_interrupted_turn(
                 has_pending = True
         return not has_pending
 
+    deferred_agent_tools: list[ToolRunFunction] = []
+
     def _has_committed_function_output(call_id: str) -> bool:
         return call_id not in approval_items_by_call_id and _has_output_item(
             call_id, "function_call_output"
@@ -2260,6 +2265,8 @@ async def resolve_interrupted_turn(
             return False
 
         if _has_committed_function_output(call_id):
+            if run._sibling_fork:
+                deferred_agent_tools.append(run)
             return True
 
         pending_run_result = peek_agent_tool_run_result(
@@ -2270,6 +2277,8 @@ async def resolve_interrupted_turn(
             if _can_continue_child(pending_run_result):
                 rerun_function_call_ids.add(call_id)
                 return False
+            # A paused child may already own a fork for a shared workspace.
+            deferred_agent_tools.append(run)
             return True
 
         binding_status = context_wrapper._approved_tool_invocation_status(
@@ -2277,6 +2286,8 @@ async def resolve_interrupted_turn(
             tool_lookup_key=get_function_tool_lookup_key_for_tool(run.function_tool),
         )
         if binding_status is not None:
+            if binding_status[1] and run._sibling_fork:
+                deferred_agent_tools.append(run)
             return binding_status[1]
 
         return False
@@ -2410,6 +2421,7 @@ async def resolve_interrupted_turn(
         return ToolRunFunction(
             tool_call=stable_call,
             function_tool=run.function_tool,
+            _sibling_fork=run._sibling_fork.copy(),
         )
 
     stable_function_runs = [_snapshot_function_run(run) for run in processed_response.functions]
@@ -3011,6 +3023,7 @@ async def resolve_interrupted_turn(
     ) -> ToolRunFunction:
         if stale_run is None:
             return current_run
+        current_run._sibling_fork = stale_run._sibling_fork.copy()
         cached_result = _cached_nested_result(stale_run)
         pending_result = _pending_nested_result(stale_run)
         if stale_run.function_tool is not current_run.function_tool:
@@ -3069,6 +3082,19 @@ async def resolve_interrupted_turn(
         stale_function = stale_functions.get(call_id)
         original_binding = processed_response.mcp_tool_bindings.get(call_id)
         current_function = current_functions.get(call_id)
+        # A missing-tool response cannot transfer a shared checkpoint to another owner.
+        if (
+            stale_function is not None
+            and stale_function._sibling_fork
+            and (
+                current_function is None
+                or current_function.function_tool._agent_instance
+                is not stale_function.function_tool._agent_instance
+            )
+        ):
+            if stale_function._sibling_fork.get("storage") != "retired":
+                raise UserError("Restore the original sandbox tool to resume its checkpoint.")
+            stale_function._sibling_fork.clear()
         if current_function is not None:
             current_binding = current_function.function_tool._mcp_tool_binding
             missing_mcp_binding = (
@@ -3345,6 +3371,7 @@ async def resolve_interrupted_turn(
 
     function_tool_runs = await _select_function_tool_runs_for_resume(
         selectable_function_runs,
+        deferred_agent_tools=deferred_agent_tools,
         approval_items_by_call_id=function_approval_items_by_call_id,
         context_wrapper=context_wrapper,
         needs_approval_checker=_function_requires_approval,
@@ -3424,6 +3451,7 @@ async def resolve_interrupted_turn(
         shell_calls=approved_shell_calls,
         apply_patch_calls=approved_apply_patch_calls,
     )
+    plan.deferred_agent_tools = deferred_agent_tools
     missing_output_items = await _build_tool_not_found_output_items(
         agent=public_agent,
         calls=missing_function_tools,
@@ -3489,6 +3517,7 @@ async def resolve_interrupted_turn(
             _local_shell_results,
         ) = await _execute_tool_plan(
             plan=plan,
+            retryable=run_state is not None,
             bindings=bindings,
             hooks=hooks,
             context_wrapper=context_wrapper,

@@ -1151,6 +1151,7 @@ class Agent(AgentBase, Generic[TContext]):
                     validate_agent_tool(child_settings(), resolved_input)
                 child = cast(Agent[Any], self)
                 child_input = resume_state if resume_state is not None else resolved_input
+                reader = context._agent_tool_reader if isinstance(context, ToolContext) else None
                 # Resolve the application context on resume without losing nested approvals.
                 options: RunOptions[Any] = {
                     "context": nested_context,
@@ -1168,7 +1169,7 @@ class Agent(AgentBase, Generic[TContext]):
                     with (
                         _agent_tool_run(context),
                         agent_tool_run_scope(validate_agent_tool),
-                        _agent_tool_archives(),
+                        _agent_tool_archives(child, reader),
                     ):
                         run_result_streaming = Runner.run_streamed(
                             starting_agent=child, input=child_input, **options
@@ -1274,7 +1275,7 @@ class Agent(AgentBase, Generic[TContext]):
                     with (
                         _agent_tool_run(context),
                         agent_tool_run_scope(validate_agent_tool),
-                        _agent_tool_archives(),
+                        _agent_tool_archives(child, reader),
                     ):
                         run_result = await Runner.run(
                             starting_agent=child, input=child_input, **options

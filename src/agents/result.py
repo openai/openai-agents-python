@@ -48,6 +48,7 @@ from .run_internal.items import (
 )
 from .run_internal.run_steps import (
     NextStepInterruption,
+    NextStepRunAgain,
     ProcessedResponse,
     QueueCompleteSentinel,
 )
@@ -195,6 +196,17 @@ def _populate_state_from_result(
                 state._last_processed_response = source_state._last_processed_response
                 state._previous_response_id = source_state._previous_response_id
                 state._current_turn = source_state._current_turn
+        elif (
+            isinstance(source_state._current_step, NextStepRunAgain)
+            and source_state._last_processed_response is not None
+            and any(
+                run._sibling_fork.get("storage") == "retired"
+                for run in source_state._last_processed_response.functions
+            )
+        ):
+            # The stream can fail before publishing the response whose tool batch settled.
+            # Keep its cleanup receipts with the advanced checkpoint, including after handoff.
+            state._last_processed_response = source_state._last_processed_response
         # A streamed result exists before its terminal append does, so a checkpoint taken from a
         # failed stream has to keep the fail-closed marker or it would look resumable.
         state._terminal_unrecoverable = (
