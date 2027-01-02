@@ -21,6 +21,7 @@ import pytest
 from openai.types.responses import ResponseCompactionItem
 from openai.types.responses.response_output_item import LocalShellCall, LocalShellCallAction
 from openai.types.responses.response_reasoning_item import ResponseReasoningItem, Summary
+from openai.types.shared.reasoning import Reasoning
 
 import agents._debug as _debug
 import agents.sandbox.runtime_agent_preparation as runtime_agent_preparation_module
@@ -34,12 +35,15 @@ from agents import (
     RunHooks,
     Runner,
     function_tool,
+    handoff,
 )
 from agents._run_state_agent_identity import _build_agent_identity_map
+from agents.decorators import tool
 from agents.exceptions import InputGuardrailTripwireTriggered, UserError
 from agents.guardrail import GuardrailFunctionOutput, InputGuardrail, OutputGuardrail
 from agents.items import ModelResponse, ToolCallOutputItem, TResponseInputItem, TResponseOutputItem
 from agents.model_settings import ModelSettings
+from agents.models import get_default_model_settings
 from agents.prompts import GenerateDynamicPromptData, Prompt
 from agents.result import RunResult, RunResultStreaming
 from agents.run import CallModelData, ModelInputData, RunConfig
@@ -6429,6 +6433,142 @@ async def test_session_manager_restores_duplicate_name_sessions_when_only_sandbo
         )
         == second_session_state
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_restored_sandbox_sessions_follow_handoff_owners_across_default_change(
+    monkeypatch: pytest.MonkeyPatch, streamed: bool
+) -> None:
+    created: list[uuid.UUID] = []
+    resumed: list[uuid.UUID] = []
+    calls: list[str] = []
+
+    # Record the provider session IDs at creation and reconnection, before any tool runs.
+    class Client(_ManifestSessionClient):
+        async def create(
+            self,
+            *,
+            snapshot: object | None = None,
+            manifest: Manifest | None = None,
+            options: None = None,
+        ) -> SandboxSession:
+            session = scripted_sandbox_session(manifest=manifest)
+            created.append(session.state.session_id)
+            return self._wrap_session(session)
+
+        async def resume(self, state: SandboxSessionState) -> SandboxSession:
+            resumed.append(state.session_id)
+            session = scripted_sandbox_session(manifest=state.manifest)
+            session.state = state
+            return self._wrap_session(session)
+
+    def graph() -> tuple[Agent[Any], SandboxAgent[Any], SandboxAgent[Any]]:
+        root = Agent(name="root")
+
+        def desk(label: str, settings: ModelSettings) -> SandboxAgent[Any]:
+            @tool(needs_approval=True)
+            def lookup() -> str:
+                calls.append(label)
+                return label
+
+            return SandboxAgent(
+                name="desk",
+                model_settings=settings.to_json_dict(),
+                tools=[lookup],
+                capabilities=[],
+                handoffs=[handoff(root, tool_name_override="back")],
+            )
+
+        a = desk("a", get_default_model_settings())
+        b = desk("b", ModelSettings(reasoning=Reasoning(effort="low"), verbosity="low"))
+        root.handoffs = [
+            handoff(a, tool_name_override="pick_a"),
+            handoff(b, tool_name_override="pick_b"),
+        ]
+        return root, a, b
+
+    monkeypatch.setenv("OPENAI_DEFAULT_MODEL", "gpt-5.6-luna")
+    root, _, b = graph()
+    model = ScriptedModel(
+        [
+            [get_function_tool_call(name, "{}", call_id=f"call-{i}")]
+            for i, name in enumerate(("pick_a", "back", "pick_b", "lookup", "back", "pick_a"))
+        ]
+    )
+    model.extend([[assistant_message("done")]])
+    config = RunConfig(
+        model=model, sandbox=SandboxRunConfig(client=Client()), tracing_disabled=True
+    )
+    paused = await Runner.run(root, "start", run_config=config)
+    assert paused.last_agent is b
+    first, second = created
+    assert first != second
+    saved = paused.to_state().to_string()
+
+    monkeypatch.delenv("OPENAI_DEFAULT_MODEL")
+    root, _, b = graph()
+    restored = await RunState.from_string(root, saved)
+    (pending,) = restored.get_interruptions()
+    assert pending.agent is b
+    restored.approve(pending)
+    updated = restored.to_json()
+    current_key = updated["current_agent"].get("identity", "desk")
+    assert updated["sandbox"]["current_agent_key"] == current_key
+    sessions = updated["sandbox"]["sessions_by_agent"]
+    assert sessions[current_key]["session_state"]["session_id"] == str(second)
+    root, a, b = graph()
+    restored = await RunState.from_string(root, restored.to_string())
+    assert restored.get_interruptions()[0].agent is b
+    assert not resumed and not calls
+
+    if streamed:
+        result = Runner.run_streamed(root, restored, run_config=config)
+        async for _ in result.stream_events():
+            pass
+    else:
+        result = await Runner.run(root, restored, run_config=config)
+    assert result.last_agent is a
+    assert result.final_output == "done"
+    assert calls == ["b"]
+    assert resumed == [second, first]
+    assert created == [first, second]
+
+
+@pytest.mark.asyncio
+async def test_restore_rejects_ambiguous_sandbox_owner_after_return_to_root() -> None:
+    @tool(needs_approval=True)
+    def confirm() -> str:
+        raise AssertionError("An unresolved checkpoint must not run the tool.")
+
+    root = Agent(name="root", tools=[confirm])
+    a = SandboxAgent(name="desk", capabilities=[], default_manifest=Manifest(), handoffs=[root])
+    b = SandboxAgent(name="desk", capabilities=[], default_manifest=Manifest(), handoffs=[root])
+    root.handoffs = [
+        handoff(a, tool_name_override="pick"),
+        handoff(b, tool_name_override="pick", is_enabled=lambda ctx, agent: False),
+    ]
+    model = ScriptedModel(
+        [
+            [get_function_tool_call(name, "{}", call_id=name)]
+            for name in ("pick", "transfer_to_root", "confirm")
+        ]
+    )
+    client = _ManifestSessionClient()
+    paused = await Runner.run(
+        root,
+        "start",
+        run_config=RunConfig(
+            model=model, sandbox=SandboxRunConfig(client=client), tracing_disabled=True
+        ),
+    )
+    assert paused.last_agent is root
+    assert len(client.created_manifests) == 1
+    state = paused.to_state()
+    # The saved session still needs a proven owner even without a tool-use snapshot.
+    state.set_tool_use_tracker_snapshot(None)
+    with pytest.raises(UserError, match="ambiguous handoff destination"):
+        await RunState.from_string(root, state.to_string())
 
 
 @pytest.mark.asyncio
