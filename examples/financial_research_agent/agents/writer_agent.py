@@ -9,9 +9,12 @@ WRITER_PROMPT = (
     "a set of raw search summaries. Your task is to synthesize these into a long‑form markdown "
     "report (at least several paragraphs) including a short executive summary and follow‑up "
     "questions. If needed, you can call the available analysis tools (e.g. fundamentals_analysis, "
-    "risk_analysis) to get short specialist write‑ups to incorporate. Every material numeric or "
-    "time-sensitive claim must include an inline Markdown citation using a URL supplied in the "
-    "research evidence. Never invent or alter a source URL. Use only information published "
+    "risk_analysis) to get short specialist write‑ups to incorporate. In both the executive "
+    "summary and the report, distinguish findings from scenarios. When factors work in opposite "
+    "directions, state a net effect only if the evidence establishes it. Otherwise, explain "
+    "what the outcome depends on. Every material numeric or time-sensitive claim must include "
+    "an inline Markdown citation using a URL supplied in the research evidence. "
+    "Never invent or alter a source URL. Use only information published "
     "by the UTC research cutoff. The retrieval date does not establish when a source was "
     "published. For requests about the latest results, identify the reporting period. If the "
     "evidence cannot confirm it was the latest as of the cutoff, explicitly say so in both "
@@ -20,10 +23,11 @@ WRITER_PROMPT = (
 
 REVISION_PROMPT = (
     f"{WRITER_PROMPT} You are revising an existing report after evidence verification. Address "
-    "every verification issue, remove claims that cannot be supported, preserve valid analysis, "
-    "and return a complete replacement report rather than a patch or commentary. Copy replacement "
-    "citation URLs verbatim from each verification issue's source_urls; do not change path casing, "
-    "language segments, or query parameters."
+    "every verification issue wherever the claim appears. Remove unsupported claims, including "
+    "conclusions that go beyond otherwise valid findings. Preserve supported analysis and carry "
+    "its qualifications into the executive summary. Return a complete replacement report. "
+    "Copy replacement citation URLs verbatim from each verification issue's source_urls. "
+    "Do not change path casing, language segments, or query parameters."
 )
 
 
