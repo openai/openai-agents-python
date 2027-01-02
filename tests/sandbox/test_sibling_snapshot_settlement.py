@@ -970,7 +970,28 @@ async def test_retirement_tracing_and_session_recovery(
     from tests.deferred_session_writes.helpers import _FailingResumeSession
     from tests.testing_processor import fetch_ordered_spans
 
+    class Capture(io.BytesIO):
+        def close(self) -> None:
+            with custom_span("capture-close"):
+                super().close()
+
+    class Session(_MemorySession):
+        async def persist_workspace(self) -> io.BytesIO:
+            return Capture(self.name.encode())
+
     class Store(_RetiringStore):
+        async def aclose(self) -> None:
+            with custom_span("store-close"):
+                pass
+
+        async def upload(self, snapshot_id: str, data: io.IOBase) -> None:
+            with custom_span("promotion" if snapshot_id == "project" else "publication"):
+                await super().upload(snapshot_id, data)
+
+        async def download(self, snapshot_id: str) -> io.BytesIO:
+            with custom_span("promotion-read"):
+                return await super().download(snapshot_id)
+
         def delete_sibling_snapshot(self, snapshot_id: str) -> None:
             with custom_span("store-retirement"):
                 super().delete_sibling_snapshot(snapshot_id)
@@ -980,10 +1001,23 @@ async def test_retirement_tracing_and_session_recovery(
     store = Store()
     session = _FailingResumeSession()
 
+    def resolve_store(_: Dependencies) -> Store:
+        with custom_span("store-resolve"):
+            return store
+
+    class Client(_FakeClient):
+        # The shared factory lets the test observe resolution and cleanup in separate tasks.
+        _dependencies = Dependencies().bind_factory("store", resolve_store, owns_result=True)
+
     def worker(name: str) -> FunctionTool:
         child = SandboxAgent(name=name, model=ScriptedModel([[assistant_message(name)]]))
-        worker_config = _worker_config(_MemorySession(name), store)
-        worker_config.tracing_disabled = child_disabled
+        capture = Session(name)
+        worker_config = RunConfig(
+            tracing_disabled=child_disabled,
+            sandbox=SandboxRunConfig(
+                client=Client(capture), options={}, snapshot=capture.state.snapshot
+            ),
+        )
         return child.as_tool(
             name,
             name,
@@ -1047,14 +1081,26 @@ async def test_retirement_tracing_and_session_recovery(
     assert store.contents["project"] == b"alpha"
     assert len(store.contents) == (2 if ambiguous else 1)
     spans = [getattr(item.span_data, "name", None) for item in fetch_ordered_spans()]
-    assert spans.count("store-retirement") == (0 if parent_disabled or child_disabled else 1)
+    enabled = not (parent_disabled or child_disabled)
+    assert spans.count("store-resolve") == spans.count("store-close") == (3 if enabled else 0)
+    for operation in (
+        "publication",
+        "capture-close",
+        "promotion-read",
+        "promotion",
+        "store-retirement",
+    ):
+        assert spans.count(operation) == (1 if enabled else 0), operation
 
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="Shared workspace identity is Unix-only.")
-@pytest.mark.parametrize(("join_later", "disabled"), [(False, True), (True, True), (False, False)])
-async def test_shared_retirement_preserves_joiner_opt_out(
-    join_later: bool, disabled: bool, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("join", "disabled"),
+    [("now", True), ("later", True), ("now", False), ("durable", True), ("durable", False)],
+)
+async def test_shared_snapshot_preserves_joiner_opt_out(
+    join: str, disabled: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from agents.sandbox import runtime_session_manager
     from agents.sandbox.sandboxes.unix_local import UnixLocalSandboxSessionState
@@ -1068,11 +1114,19 @@ async def test_shared_retirement_preserves_joiner_opt_out(
         backend_id = "unix_local"
 
     class Store(_RetiringStore):
+        async def upload(self, snapshot_id: str, data: io.IOBase) -> None:
+            with custom_span("shared-promotion" if snapshot_id == "project" else "shared-save"):
+                await super().upload(snapshot_id, data)
+
         def delete_sibling_snapshot(self, snapshot_id: str) -> None:
             with custom_span("shared-retirement"):
                 super().delete_sibling_snapshot(snapshot_id)
 
     store = Store()
+
+    @tool(needs_approval=True)
+    def finish() -> str:
+        return "ok"
 
     def worker(name: str) -> FunctionTool:
         session = _MemorySession(name)
@@ -1089,13 +1143,16 @@ async def test_shared_retirement_preserves_joiner_opt_out(
                 manifest=manifest,
                 snapshot=session.state.snapshot,
             )
-        child = SandboxAgent(name=name, model=ScriptedModel([[assistant_message(name)]]))
+        steps = [ModelStep(output=[assistant_message(name)])]
+        if name == "alpha" and join == "durable":
+            steps.insert(0, ModelStep(output=[function_call("finish", {}, call_id="inner")]))
+        child = SandboxAgent(name=name, tools=[finish], model=ScriptedModel(steps))
         return child.as_tool(
             name,
             name,
             run_config=config,
             failure_error_function=None,
-            needs_approval=name == "gamma" or (name == "beta" and join_later),
+            needs_approval=name == "gamma" or (name == "beta" and join != "now"),
         )
 
     names = ["alpha", "beta", "gamma"]
@@ -1111,7 +1168,14 @@ async def test_shared_retirement_preserves_joiner_opt_out(
     )
     config = RunConfig(tool_execution=ToolExecutionConfig(max_function_tool_concurrency=1))
     result = await Runner.run(agent, "go", run_config=config)
-    if join_later:
+    if join == "durable":
+        # An interrupted child saves a resumable copy that must survive promotion.
+        state = await RunState.from_json(agent, result.to_state().to_json())
+        state.approve(
+            next(item for item in state.get_interruptions() if item.tool_name == "finish")
+        )
+        result = await Runner.run(agent, state, run_config=config)
+    if join != "now":
         state = await RunState.from_json(agent, result.to_state().to_json())
         state.approve(next(item for item in state.get_interruptions() if item.tool_name == "beta"))
         result = await Runner.run(agent, state, run_config=config)
@@ -1121,6 +1185,10 @@ async def test_shared_retirement_preserves_joiner_opt_out(
     state.reject(state.get_interruptions()[0])
     with trace("caller"), custom_span("caller-span"):
         assert (await Runner.run(agent, state, run_config=config)).final_output == "done"
-    assert store.contents == {"project": b"beta"}
+    expected = {"project": b"beta"}
+    if join == "durable":
+        expected[private] = b"beta"
+    assert store.contents == expected
     spans = [getattr(item.span_data, "name", None) for item in fetch_ordered_spans()]
-    assert spans.count("shared-retirement") == (0 if disabled else 1)
+    assert spans.count("shared-promotion") == (0 if disabled else 1)
+    assert spans.count("shared-retirement") == (0 if disabled or join == "durable" else 1)

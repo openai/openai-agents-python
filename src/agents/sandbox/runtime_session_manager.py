@@ -11,7 +11,7 @@ import threading
 import unicodedata
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
-from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from contextlib import aclosing, asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -677,6 +677,20 @@ _nested_workspaces: ContextVar[_NestedWorkspaces | None] = ContextVar(
 )
 
 
+def _sibling_snapshot_trace(disabled: bool) -> TraceCtxManager | nullcontext[None]:
+    # Deferred callbacks can outlive the child trace but must still honor its opt-out.
+    if not disabled:
+        return nullcontext()
+    return TraceCtxManager(
+        workflow_name="Sandbox snapshot",
+        trace_id=None,
+        group_id=None,
+        metadata=None,
+        tracing=None,
+        disabled=True,
+    )
+
+
 @dataclass
 class _RetiredFork:
     snapshot: LocalSnapshot | RemoteSnapshot
@@ -686,24 +700,9 @@ class _RetiredFork:
 
     async def release(self) -> None:
         self.receipt.clear()
-        # The run trace has already unwound. Opted-out callbacks must not inherit the caller.
-        with (
-            TraceCtxManager(
-                workflow_name="Sandbox snapshot cleanup",
-                trace_id=None,
-                group_id=None,
-                metadata=None,
-                tracing=None,
-                disabled=True,
-            )
-            if self.tracing_disabled
-            else nullcontext()
-        ):
-            dependencies = self.bindings.clone()
-            try:
+        with _sibling_snapshot_trace(self.tracing_disabled):
+            async with aclosing(self.bindings.clone()) as dependencies:
                 await self.snapshot._retire_sibling_snapshot(dependencies)
-            finally:
-                await dependencies.aclose()
 
 
 _retired_forks: ContextVar[list[_RetiredFork] | None] = ContextVar(
@@ -843,11 +842,11 @@ class _SiblingWorkspace:
             binding = b"temporary-sibling\0" + binding
         return hashlib.sha256(binding).hexdigest()[:32]
 
-    def suppress_cleanup_trace(self) -> None:
+    def suppress_deferred_trace(self) -> None:
         # A shared capture can outlive the joining tool. Remember only its veto,
         # never a trace context or permission to enable tracing.
         self.tracing_disabled = True
-        if self.temporary_bindings is not None and self.receipt:
+        if self.receipt:
             self.receipt["suppress_cleanup_trace"] = "true"
 
     def queue_retirement(self) -> None:
@@ -880,7 +879,8 @@ class _SiblingWorkspace:
 
     def discard(self) -> None:
         if self.staged is not None:
-            _close_best_effort(self.staged[1])
+            with _sibling_snapshot_trace(self.tracing_disabled):
+                _close_best_effort(self.staged[1])
             self.staged = None
 
     def needs_capture(self, session: BaseSandboxSession) -> bool:
@@ -923,15 +923,13 @@ class _SiblingWorkspace:
         target = self.archive.snapshot
         source = target.model_copy(update={"id": self.fork})
         try:
-            dependencies = bindings.clone()
-            try:
-                data = await source.restore(dependencies=dependencies)
-                try:
-                    await target.persist(data, dependencies=dependencies)
-                finally:
-                    _close_best_effort(data)
-            finally:
-                await dependencies.aclose()
+            with _sibling_snapshot_trace(self.tracing_disabled):
+                async with aclosing(bindings.clone()) as dependencies:
+                    data = await source.restore(dependencies=dependencies)
+                    try:
+                        await target.persist(data, dependencies=dependencies)
+                    finally:
+                        _close_best_effort(data)
         except BaseException as error:
             safe_error = _replace_protected_mount_error(error)
         else:
@@ -952,15 +950,13 @@ class _SiblingWorkspace:
         destination = (
             state.snapshot.model_copy(update={"id": self.destination()}) if fork else state.snapshot
         )
-        dependencies = bindings.clone()
-        try:
-            await destination.persist(data, dependencies=dependencies)
-            if destination != state.snapshot:
-                self.fork = destination.id
-                self.published(state.model_copy(update={"snapshot": destination}))
-            on_saved()
-        finally:
-            await dependencies.aclose()
+        with _sibling_snapshot_trace(self.tracing_disabled):
+            async with aclosing(bindings.clone()) as dependencies:
+                await destination.persist(data, dependencies=dependencies)
+                if destination != state.snapshot:
+                    self.fork = destination.id
+                    self.published(state.model_copy(update={"snapshot": destination}))
+                on_saved()
 
     def published(self, state: SandboxSessionState, bindings: Dependencies | None = None) -> None:
         root = self.archive.shared_root
@@ -972,14 +968,15 @@ class _SiblingWorkspace:
                 self.batch.fallbacks[self.fork] = (self, bindings)
             if self.temporary_bindings is not None:
                 self.receipt["storage"] = "temporary"
-                if self.tracing_disabled:
-                    self.suppress_cleanup_trace()
             self.receipt.update(
                 root=root or "",
                 proof=self.proof.hex,
                 purpose="fallback" if self.fallback else "shared",
                 seed=uuid.uuid5(self.proof, seed.model_dump_json()).hex,
             )
+            # Both durable and temporary copies can be promoted after another approval.
+            if self.tracing_disabled:
+                self.suppress_deferred_trace()
 
 
 class _SiblingArchives:
@@ -1170,7 +1167,7 @@ class _SiblingArchives:
                 supersede(peer)
         for peer in peers.values():
             if peer.tracing_disabled or peer.fork in self.untraced_forks:
-                peer.suppress_cleanup_trace()
+                peer.suppress_deferred_trace()
 
         claimed: dict[int, _WorkspaceArchive] = {}
         promotions: list[tuple[_SiblingWorkspace, Dependencies]] = []
@@ -1397,7 +1394,7 @@ class _SiblingArchives:
         peer = self.workspace(archive)
         if peer is not None:
             if call in self.tracing_disabled:
-                peer.suppress_cleanup_trace()
+                peer.suppress_deferred_trace()
             if resources._started:
                 # Earlier independent readers reserved this participant's seed at startup.
                 peer.readers = self.pending.copy()
