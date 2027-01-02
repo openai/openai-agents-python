@@ -72,6 +72,7 @@ class Dependencies:
     """
 
     def __init__(self) -> None:
+        self._namespace = object()
         self._bindings: dict[DependencyKey, _Binding] = {}
         self._cache: dict[DependencyKey, object] = {}
         self._pending: dict[DependencyKey, asyncio.Task[object]] = {}
@@ -102,8 +103,20 @@ class Dependencies:
         self._bind(key, _ValueBinding(value=value), overwrite=overwrite)
         return self
 
+    def _binding_identity(self, key: DependencyKey) -> tuple[object, object | None]:
+        """A factory may depend on any binding in its session's cloned namespace."""
+        binding = self._bindings.get(key)
+        value = binding.value if isinstance(binding, _ValueBinding) else self._cache.get(key)
+        return self._namespace, value
+
+    async def _prime_cached_binding(self, key: DependencyKey) -> None:
+        binding = self._bindings.get(key)
+        if isinstance(binding, _FactoryBinding) and binding.cache:
+            await self.get(key)
+
     def clone(self) -> Dependencies:
         cloned = Dependencies()
+        cloned._namespace = self._namespace
         for key, binding in self._bindings.items():
             if isinstance(binding, _ValueBinding):
                 cloned._bindings[key] = _ValueBinding(value=binding.value)
@@ -146,6 +159,7 @@ class Dependencies:
     ) -> None:
         if not overwrite and key in self._bindings:
             raise DependenciesBindingError(f"Dependency `{key}` is already bound")
+        self._namespace = object()
         self._bindings[key] = binding
         self._cache.pop(key, None)
         pending = self._pending.pop(key, None)

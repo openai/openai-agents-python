@@ -300,7 +300,7 @@ class BaseSandboxSession(abc.ABC):
     # Cleanup can call stop() after a failed start, even on a previously ready session.
     _workspace_incomplete: bool = False
     _started_from_snapshot: bool = False
-    _joining_live_workspace: bool = False
+    _workspace_join: Literal["live", "initialized"] | None = None
     _max_manifest_entry_concurrency: int | None = DEFAULT_MAX_MANIFEST_ENTRY_CONCURRENCY
     _max_local_dir_file_concurrency: int | None = DEFAULT_MAX_LOCAL_DIR_FILE_CONCURRENCY
     _archive_limits: SandboxArchiveLimits | None = None
@@ -413,7 +413,7 @@ class BaseSandboxSession(abc.ABC):
         if await self.state.snapshot.restorable(dependencies=self.dependencies):
             self._started_from_snapshot = True
             if (
-                self._joining_live_workspace
+                self._workspace_join is not None
                 or await self._can_reuse_restorable_snapshot_workspace()
             ):
                 # A live peer may already have edited the restored workspace.
@@ -423,9 +423,10 @@ class BaseSandboxSession(abc.ABC):
                 # Fresh workspaces and drifted preserved workspaces both need the durable snapshot
                 # restored before ephemeral state is rebuilt.
                 await self._restore_snapshot_and_reapply_ephemeral_on_resume()
-        elif self._can_reuse_preserved_workspace_on_resume():
-            # There is no durable snapshot to restore, but a reconnected backend may still need
-            # ephemeral mounts/files refreshed without reapplying the full manifest.
+        elif (
+            self._workspace_join == "initialized" or self._can_reuse_preserved_workspace_on_resume()
+        ):
+            # A nested peer may have initialized the shared root before the seed archive existed.
             self._workspace_incomplete = False
             await self._reapply_ephemeral_manifest_on_resume()
         else:

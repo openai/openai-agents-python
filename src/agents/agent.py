@@ -924,6 +924,7 @@ class Agent(AgentBase, Generic[TContext]):
             from .result import RunResultBase
             from .run import DEFAULT_MAX_TURNS, Runner
             from .run_internal.guardrails import agent_tool_run_scope
+            from .sandbox.runtime_session_manager import _agent_tool_archives
             from .tool_context import ToolContext
 
             tool_name = (
@@ -1164,7 +1165,11 @@ class Agent(AgentBase, Generic[TContext]):
                 }
                 if on_stream is not None:
                     stream_handler = on_stream
-                    with _agent_tool_run(context), agent_tool_run_scope(validate_agent_tool):
+                    with (
+                        _agent_tool_run(context),
+                        agent_tool_run_scope(validate_agent_tool),
+                        _agent_tool_archives(),
+                    ):
                         run_result_streaming = Runner.run_streamed(
                             starting_agent=child, input=child_input, **options
                         )
@@ -1266,7 +1271,11 @@ class Agent(AgentBase, Generic[TContext]):
                         raise
                     run_result = run_result_streaming
                 else:
-                    with _agent_tool_run(context), agent_tool_run_scope(validate_agent_tool):
+                    with (
+                        _agent_tool_run(context),
+                        agent_tool_run_scope(validate_agent_tool),
+                        _agent_tool_archives(),
+                    ):
                         run_result = await Runner.run(
                             starting_agent=child, input=child_input, **options
                         )

@@ -392,6 +392,8 @@ class SandboxRuntime(Generic[TContext]):
                         and result._initial_input_guardrails_pending
                     )
                     and (result is not None or retained_state)
+                    # Agent tools retain successful child results only for pending approvals.
+                    and (failed or (result is not None and bool(result.interruptions)))
                 )
                 saved = await self._session_manager.cleanup(failed=failed, recoverable=recoverable)
             except BaseException:
