@@ -20,6 +20,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Iterable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -56,6 +57,7 @@ from ....sandbox.session.pty_types import (
     PTY_PROCESSES_MAX,
     PTY_PROCESSES_WARNING,
     PtyExecUpdate,
+    _settle_pty_cleanup,
     allocate_pty_process_id,
     clamp_pty_yield_time_ms,
     process_id_to_prune_from_meta,
@@ -154,9 +156,10 @@ def _daytona_exec_transport_error(
     *,
     command: tuple[str | Path, ...],
     cause: BaseException,
+    backend: str = "daytona",
 ) -> ExecTransportError:
     detail = _daytona_provider_error_detail(cause)
-    context: dict[str, object] = {"backend": "daytona"}
+    context: dict[str, object] = {"backend": backend}
     retryable, reason = _daytona_provider_retryability(cause)
     if reason is not None:
         context["reason"] = reason
@@ -261,7 +264,11 @@ def _daytona_exception_types(*names: str) -> tuple[type[BaseException], ...]:
 
     exceptions: list[type[BaseException]] = []
     for name in names:
-        value = getattr(daytona_module, name, None)
+        try:
+            value = getattr(daytona_module, name, None)
+        except ImportError:
+            # SDK 2.x raises ImportError for renamed error classes even with a default.
+            continue
         if isinstance(value, type) and issubclass(value, BaseException):
             exceptions.append(value)
     return tuple(exceptions)
@@ -284,6 +291,8 @@ def _daytona_non_retryable_error_types() -> tuple[type[BaseException], ...]:
         "DaytonaNotFoundError",
         "DaytonaAuthenticationError",
         "DaytonaAuthorizationError",
+        "DaytonaForbiddenError",
+        "DaytonaBadRequestError",
         "DaytonaValidationError",
         "DaytonaConflictError",
     )
@@ -374,10 +383,7 @@ class DaytonaSandboxClientOptions(BaseSandboxClientOptions):
         )
 
 
-class DaytonaSandboxSessionState(SandboxSessionState):
-    """Serializable state for a Daytona-backed session."""
-
-    type: Literal["daytona"] = "daytona"
+class _DaytonaSessionState(SandboxSessionState):
     sandbox_id: str
     sandbox_snapshot_name: str | None = None
     image: str | None = None
@@ -426,6 +432,12 @@ class DaytonaSandboxSessionState(SandboxSessionState):
         return False
 
 
+class DaytonaSandboxSessionState(_DaytonaSessionState):
+    """Serializable state for a Daytona-backed session."""
+
+    type: Literal["daytona"] = "daytona"
+
+
 _SAVED_LOCAL_SOURCE = "_daytona_saved_local_source"
 _LOCAL_SOURCE_ERROR = (
     "Daytona cannot read local sources from saved state. "
@@ -446,12 +458,15 @@ class _DaytonaPtySessionEntry:
     last_used: float = field(default_factory=time.monotonic)
     exit_code: int | None = None
     worker_task: asyncio.Task[None] | None = None
+    failure: Literal["process_stream_failed", "output_limit_exceeded"] | None = None
+    pending_output: bytearray = field(default_factory=bytearray)
+    close_task: asyncio.Task[None] | None = None
 
 
-class DaytonaSandboxSession(BaseSandboxSession):
+class _DaytonaSession(BaseSandboxSession):
     """Daytona-backed sandbox session implementation."""
 
-    state: DaytonaSandboxSessionState
+    state: _DaytonaSessionState
     _sandbox: Any
     _backend_action: Literal["created", "started", "paused"] | None = None
     _startup_failed: bool = False
@@ -459,21 +474,13 @@ class DaytonaSandboxSession(BaseSandboxSession):
     _pty_sessions: dict[int, _DaytonaPtySessionEntry]
     _reserved_pty_process_ids: set[int]
 
-    def __init__(self, *, state: DaytonaSandboxSessionState, sandbox: Any) -> None:
+    def __init__(self, *, state: _DaytonaSessionState, sandbox: Any) -> None:
         self.state = state
         self._sandbox = sandbox
         self._pty_lock = asyncio.Lock()
+        self._pty_lifecycle: asyncio.Lock | nullcontext[None] = nullcontext()
         self._pty_sessions = {}
         self._reserved_pty_process_ids = set()
-
-    @classmethod
-    def from_state(
-        cls,
-        state: DaytonaSandboxSessionState,
-        *,
-        sandbox: Any,
-    ) -> DaytonaSandboxSession:
-        return cls(state=state, sandbox=sandbox)
 
     @property
     def sandbox_id(self) -> str:
@@ -539,13 +546,27 @@ class DaytonaSandboxSession(BaseSandboxSession):
     async def _validate_path_access(self, path: Path | str, *, for_write: bool = False) -> Path:
         return await self._validate_remote_path_access(path, for_write=for_write)
 
+    async def _workspace_exec(
+        self, command: str, *, timeout: int, env: dict[str, str] | None = None
+    ) -> Any:
+        return await self._sandbox.process.exec(command, timeout=timeout, env=env)
+
+    async def _download_file(self, path: str, timeout: int) -> bytes:
+        return cast(bytes, await self._sandbox.fs.download_file(path, timeout))
+
+    async def _upload_file(self, data: bytes, path: str, *, timeout: int) -> None:
+        await self._sandbox.fs.upload_file(data, path, timeout=timeout)
+
+    async def _create_folder(self, path: str) -> None:
+        await self._sandbox.fs.create_folder(path, "755")
+
     async def _prepare_workspace_root(self) -> None:
         """Create the workspace root before SDK exec calls use it as cwd."""
         root = sandbox_path_str(self.state.manifest.root)
         error_root = posix_path_for_error(root)
         try:
             envs = await self._resolved_envs()
-            result = await self._sandbox.process.exec(
+            result = await self._workspace_exec(
                 f"mkdir -p -- {shlex.quote(root)}",
                 env=envs or None,
                 timeout=self.state.timeouts.fast_op_s,
@@ -557,7 +578,7 @@ class DaytonaSandboxSession(BaseSandboxSession):
                 message = f"{message}: Daytona workspace root setup failed: {detail}"
             raise WorkspaceStartError(
                 path=error_root,
-                context={"backend": "daytona", "reason": "workspace_root_setup_failed"},
+                context={"backend": self.state.type, "reason": "workspace_root_setup_failed"},
                 cause=e,
                 message=message,
             ) from e
@@ -573,7 +594,7 @@ class DaytonaSandboxSession(BaseSandboxSession):
             raise WorkspaceStartError(
                 path=error_root,
                 context={
-                    "backend": "daytona",
+                    "backend": self.state.type,
                     "reason": "workspace_root_nonzero_exit",
                     "exit_code": exit_code,
                     "output": output,
@@ -614,23 +635,8 @@ class DaytonaSandboxSession(BaseSandboxSession):
             only_ephemeral=only_ephemeral, provision_accounts=provision_accounts
         )
 
-    async def start(self) -> None:
-        if self._backend_action == "paused":
-            await self._sandbox.start(timeout=self.state.start_timeout)
-            self._backend_action = "started"
-        try:
-            await super().start()
-        except BaseException:
-            # Failed context entry skips __aexit__, even if snapshot lookup already opened storage.
-            if self.state._requires_local_read():
-                await self._rollback_failed_start()
-            raise
-        self._backend_action = None
-        self._startup_failed = False
-
-    async def _rollback_failed_start(self) -> None:
+    async def _rollback_failed_start(self, *, retained: bool) -> None:
         self._startup_failed = True
-        retained = self._backend_action != "created"
         rollback = asyncio.gather(
             self._shutdown_backend(), self._aclose_dependencies(), return_exceptions=True
         )
@@ -695,7 +701,7 @@ class DaytonaSandboxSession(BaseSandboxSession):
         if path == Path("/"):
             return
         try:
-            await self._sandbox.fs.create_folder(sandbox_path_str(path), "755")
+            await self._create_folder(sandbox_path_str(path))
         except Exception as e:
             raise WorkspaceArchiveWriteError(
                 path=path,
@@ -773,7 +779,9 @@ class DaytonaSandboxSession(BaseSandboxSession):
         except Exception as e:
             if timeout_error_types and isinstance(e, timeout_error_types):
                 raise ExecTimeoutError(command=command, timeout_s=timeout, cause=e) from e
-            raise _daytona_exec_transport_error(command=command, cause=e) from e
+            raise _daytona_exec_transport_error(
+                command=command, cause=e, backend=self.state.type
+            ) from e
         finally:
             try:
                 await asyncio.wait_for(
@@ -796,7 +804,6 @@ class DaytonaSandboxSession(BaseSandboxSession):
         yield_time_s: float | None = None,
         max_output_tokens: int | None = None,
     ) -> PtyExecUpdate:
-        PtySize = _import_pty_size()
         sanitized = self._prepare_exec_command(*command, shell=shell, user=user)
         cmd_str = shlex.join(str(part) for part in sanitized)
         envs = await self._resolved_envs()
@@ -811,6 +818,64 @@ class DaytonaSandboxSession(BaseSandboxSession):
             tty=tty,
         )
 
+        process_id: int | None = None
+        try:
+            async with self._pty_lifecycle:
+                try:
+                    await self._launch_pty_process(entry, cmd_str, cwd, envs, exec_timeout)
+                    async with self._pty_lock:
+                        process_id = allocate_pty_process_id(self._reserved_pty_process_ids)
+                        self._reserved_pty_process_ids.add(process_id)
+                        pruned = self._prune_pty_sessions_if_needed()
+                        self._pty_sessions[process_id] = entry
+                        process_count = len(self._pty_sessions)
+                except BaseException as error:
+                    await _settle_pty_cleanup(self._terminate_pty_entry(entry))
+                    if isinstance(error, (asyncio.TimeoutError, *timeout_error_types)):
+                        raise ExecTimeoutError(
+                            command=command, timeout_s=timeout, cause=error
+                        ) from error
+                    if isinstance(error, Exception):
+                        raise _daytona_exec_transport_error(
+                            command=command, cause=error, backend=self.state.type
+                        ) from error
+                    raise
+                if pruned is not None:
+                    await self._terminate_pty_entry(pruned)
+
+            if process_count >= PTY_PROCESSES_WARNING:
+                logger.warning(
+                    "PTY process count reached warning threshold: %s active sessions",
+                    process_count,
+                )
+
+            yield_time_ms = 10_000 if yield_time_s is None else int(yield_time_s * 1000)
+            output, original_token_count, output_closed = await self._collect_pty_output(
+                entry=entry,
+                yield_time_ms=clamp_pty_yield_time_ms(yield_time_ms),
+                max_output_tokens=max_output_tokens,
+            )
+            return await self._finalize_pty_update(
+                process_id=process_id,
+                entry=entry,
+                output=output,
+                original_token_count=original_token_count,
+                output_closed=output_closed,
+            )
+        except BaseException:
+            # The caller cannot terminate a process whose first update was never delivered.
+            if process_id is not None:
+                await _settle_pty_cleanup(self._discard_pty_entry(process_id, entry))
+            raise
+
+    async def _launch_pty_process(
+        self,
+        entry: _DaytonaPtySessionEntry,
+        cmd_str: str,
+        cwd: str,
+        envs: dict[str, str],
+        exec_timeout: float,
+    ) -> None:
         async def _on_data(chunk: bytes | str) -> None:
             raw = (
                 chunk.encode("utf-8", errors="replace") if isinstance(chunk, str) else bytes(chunk)
@@ -819,113 +884,55 @@ class DaytonaSandboxSession(BaseSandboxSession):
                 entry.output_chunks.append(raw)
             entry.output_notify.set()
 
-        pruned: _DaytonaPtySessionEntry | None = None
-        registered = False
-        try:
-            if tty:
-                pty_handle = await asyncio.wait_for(
-                    self._sandbox.process.create_pty_session(
-                        id=daytona_session_id,
-                        on_data=_on_data,
-                        cwd=cwd,
-                        envs=envs or None,
-                        pty_size=PtySize(cols=80, rows=24),
-                    ),
-                    timeout=exec_timeout,
-                )
-                entry.pty_handle = pty_handle
-                entry.worker_task = asyncio.create_task(self._run_pty_waiter(entry))
-                await asyncio.wait_for(pty_handle.wait_for_connection(), timeout=exec_timeout)
-                await asyncio.wait_for(
-                    pty_handle.send_input(cmd_str + "\n"),
-                    timeout=self.state.timeouts.fast_op_s,
-                )
-            else:
-                SessionExecuteRequest = _import_session_execute_request()
-                env_args = (
-                    " ".join(shlex.quote(f"{key}={value}") for key, value in envs.items())
-                    if envs
-                    else ""
-                )
-                env_wrapper = f"env -- {env_args} " if env_args else ""
-                session_cmd = f"cd {shlex.quote(cwd)} && {env_wrapper}{cmd_str}"
-                await asyncio.wait_for(
-                    self._sandbox.process.create_session(daytona_session_id),
-                    timeout=exec_timeout,
-                )
-                resp = await asyncio.wait_for(
-                    self._sandbox.process.execute_session_command(
-                        daytona_session_id,
-                        SessionExecuteRequest(command=session_cmd, run_async=True),
-                    ),
-                    timeout=exec_timeout,
-                )
-                entry.cmd_id = resp.cmd_id
-                entry.worker_task = asyncio.create_task(
-                    self._run_session_reader(
-                        entry,
-                        daytona_session_id,
-                        resp.cmd_id,
-                        _on_data,
-                    )
-                )
-
-            async with self._pty_lock:
-                process_id = allocate_pty_process_id(self._reserved_pty_process_ids)
-                self._reserved_pty_process_ids.add(process_id)
-                pruned = self._prune_pty_sessions_if_needed()
-                self._pty_sessions[process_id] = entry
-                process_count = len(self._pty_sessions)
-                registered = True
-        except asyncio.TimeoutError as e:
-            if not registered:
-                cleanup_task = asyncio.ensure_future(self._terminate_pty_entry(entry))
-                try:
-                    await asyncio.shield(cleanup_task)
-                except BaseException:
-                    await asyncio.shield(cleanup_task)
-            raise ExecTimeoutError(command=command, timeout_s=timeout, cause=e) from e
-        except Exception as e:
-            if not registered:
-                cleanup_task = asyncio.ensure_future(self._terminate_pty_entry(entry))
-                try:
-                    await asyncio.shield(cleanup_task)
-                except BaseException:
-                    await asyncio.shield(cleanup_task)
-            if timeout_error_types and isinstance(e, timeout_error_types):
-                raise ExecTimeoutError(command=command, timeout_s=timeout, cause=e) from e
-            raise _daytona_exec_transport_error(command=command, cause=e) from e
-        except BaseException:
-            if not registered:
-                cleanup_task = asyncio.ensure_future(self._terminate_pty_entry(entry))
-                try:
-                    await asyncio.shield(cleanup_task)
-                except BaseException:
-                    await asyncio.shield(cleanup_task)
-            raise
-
-        if pruned is not None:
-            await self._terminate_pty_entry(pruned)
-
-        if process_count >= PTY_PROCESSES_WARNING:
-            logger.warning(
-                "PTY process count reached warning threshold: %s active sessions",
-                process_count,
+        daytona_session_id = entry.daytona_session_id
+        if entry.tty:
+            PtySize = _import_pty_size()
+            pty_handle = await asyncio.wait_for(
+                self._sandbox.process.create_pty_session(
+                    id=daytona_session_id,
+                    on_data=_on_data,
+                    cwd=cwd,
+                    envs=envs or None,
+                    pty_size=PtySize(cols=80, rows=24),
+                ),
+                timeout=exec_timeout,
             )
-
-        yield_time_ms = 10_000 if yield_time_s is None else int(yield_time_s * 1000)
-        output, original_token_count, output_closed = await self._collect_pty_output(
-            entry=entry,
-            yield_time_ms=clamp_pty_yield_time_ms(yield_time_ms),
-            max_output_tokens=max_output_tokens,
-        )
-        return await self._finalize_pty_update(
-            process_id=process_id,
-            entry=entry,
-            output=output,
-            original_token_count=original_token_count,
-            output_closed=output_closed,
-        )
+            entry.pty_handle = pty_handle
+            entry.worker_task = asyncio.create_task(self._run_pty_waiter(entry))
+            await asyncio.wait_for(pty_handle.wait_for_connection(), timeout=exec_timeout)
+            await asyncio.wait_for(
+                pty_handle.send_input(cmd_str + "\n"),
+                timeout=self.state.timeouts.fast_op_s,
+            )
+        else:
+            SessionExecuteRequest = _import_session_execute_request()
+            env_args = (
+                " ".join(shlex.quote(f"{key}={value}") for key, value in envs.items())
+                if envs
+                else ""
+            )
+            env_wrapper = f"env -- {env_args} " if env_args else ""
+            session_cmd = f"cd {shlex.quote(cwd)} && {env_wrapper}{cmd_str}"
+            await asyncio.wait_for(
+                self._sandbox.process.create_session(daytona_session_id),
+                timeout=exec_timeout,
+            )
+            resp = await asyncio.wait_for(
+                self._sandbox.process.execute_session_command(
+                    daytona_session_id,
+                    SessionExecuteRequest(command=session_cmd, run_async=True),
+                ),
+                timeout=exec_timeout,
+            )
+            entry.cmd_id = resp.cmd_id
+            entry.worker_task = asyncio.create_task(
+                self._run_session_reader(
+                    entry,
+                    daytona_session_id,
+                    resp.cmd_id,
+                    _on_data,
+                )
+            )
 
     async def _run_pty_waiter(self, entry: _DaytonaPtySessionEntry) -> None:
         try:
@@ -973,6 +980,9 @@ class DaytonaSandboxSession(BaseSandboxSession):
                 entry.output_closed.set()
             entry.output_notify.set()
 
+    async def _send_pty_input(self, entry: _DaytonaPtySessionEntry, chars: str) -> None:
+        await entry.pty_handle.send_input(chars)
+
     async def pty_write_stdin(
         self,
         *,
@@ -987,11 +997,11 @@ class DaytonaSandboxSession(BaseSandboxSession):
                 session_id=session_id,
             )
 
-        if chars:
+        if chars and entry.failure is None:
             if not entry.tty:
                 raise RuntimeError("stdin is not available for this process")
             await asyncio.wait_for(
-                entry.pty_handle.send_input(chars),
+                self._send_pty_input(entry, chars),
                 timeout=self.state.timeouts.fast_op_s,
             )
             await asyncio.sleep(0.1)
@@ -1022,17 +1032,30 @@ class DaytonaSandboxSession(BaseSandboxSession):
         original_token_count: int | None,
         output_closed: bool,
     ) -> PtyExecUpdate:
+        if entry.failure is not None:
+            # The command may already have had side effects. Never replay it as a one-shot exec.
+            await _settle_pty_cleanup(self._discard_pty_entry(process_id, entry))
+            raise ExecTransportError(
+                command=(),
+                message=(
+                    "Daytona process exceeded the pending output limit. The command may have run."
+                    if entry.failure == "output_limit_exceeded"
+                    else "Daytona process communication failed. The command may have run."
+                ),
+                context={
+                    "backend": self.state.type,
+                    "reason": entry.failure,
+                    "retry_safe": False,
+                },
+                retryable=False,
+            )
         exit_code = entry.exit_code if output_closed else None
-        # Cleanup can release and reuse the ID while output collection is pending.
-        async with self._pty_lock:
-            registered = self._pty_sessions.get(process_id) is entry
-            live = registered and not output_closed
-            if registered and output_closed:
-                del self._pty_sessions[process_id]
-                self._reserved_pty_process_ids.discard(process_id)
-
-        if registered and output_closed:
-            await self._terminate_pty_entry(entry)
+        if output_closed:
+            await self._discard_pty_entry(process_id, entry)
+            live = False
+        else:
+            async with self._pty_lifecycle, self._pty_lock:
+                live = self._pty_sessions.get(process_id) is entry
 
         return PtyExecUpdate(
             process_id=process_id if live else None,
@@ -1040,6 +1063,16 @@ class DaytonaSandboxSession(BaseSandboxSession):
             exit_code=exit_code,
             original_token_count=original_token_count,
         )
+
+    async def _discard_pty_entry(self, process_id: int, entry: _DaytonaPtySessionEntry) -> None:
+        # Cleanup can release and reuse the ID while output collection is pending.
+        async with self._pty_lifecycle:
+            async with self._pty_lock:
+                if self._pty_sessions.get(process_id) is not entry:
+                    return
+                del self._pty_sessions[process_id]
+                self._reserved_pty_process_ids.discard(process_id)
+            await self._terminate_pty_entry(entry)
 
     async def pty_terminate_all(self) -> None:
         async with self._pty_lock:
@@ -1080,6 +1113,24 @@ class DaytonaSandboxSession(BaseSandboxSession):
 
     async def _terminate_pty_entry(self, entry: _DaytonaPtySessionEntry) -> None:
         try:
+            await self._close_pty_process(entry)
+        finally:
+            worker_task = entry.worker_task
+            entry.worker_task = None
+            if worker_task is not None and worker_task is not asyncio.current_task():
+                if not worker_task.done():
+                    worker_task.cancel()
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(worker_task, return_exceptions=True),
+                        timeout=self.state.timeouts.cleanup_s,
+                    )
+                except asyncio.TimeoutError:
+                    # Cancellation has been requested; cleanup timeout is non-fatal.
+                    pass
+
+    async def _close_pty_process(self, entry: _DaytonaPtySessionEntry) -> None:
+        try:
             if entry.tty:
                 await self._sandbox.process.kill_pty_session(entry.daytona_session_id)
             else:
@@ -1087,30 +1138,14 @@ class DaytonaSandboxSession(BaseSandboxSession):
         except Exception:
             pass
         finally:
-            try:
-                if entry.tty:
-                    # Daytona shields its reader from cancellation of our waiter.
-                    try:
-                        await asyncio.wait_for(
-                            entry.pty_handle.disconnect(), timeout=self.state.timeouts.cleanup_s
-                        )
-                    except Exception:
-                        # Best-effort disconnect must not prevent worker finalization.
-                        pass
-            finally:
-                worker_task = entry.worker_task
-                entry.worker_task = None
-                if worker_task is not None and worker_task is not asyncio.current_task():
-                    if not worker_task.done():
-                        worker_task.cancel()
-                    try:
-                        await asyncio.wait_for(
-                            asyncio.gather(worker_task, return_exceptions=True),
-                            timeout=self.state.timeouts.cleanup_s,
-                        )
-                    except asyncio.TimeoutError:
-                        # Cancellation has been requested; cleanup timeout is non-fatal.
-                        pass
+            if entry.tty:
+                try:
+                    await asyncio.wait_for(
+                        entry.pty_handle.disconnect(), timeout=self.state.timeouts.cleanup_s
+                    )
+                except Exception:
+                    # Best-effort disconnect must not prevent worker finalization.
+                    pass
 
     async def _read_bounded(self, path: Path, *, max_bytes: int) -> bytes:
         workspace_path = await self._validate_path_access(path)
@@ -1147,7 +1182,7 @@ class DaytonaSandboxSession(BaseSandboxSession):
         not_found_error_types = _daytona_not_found_error_types()
 
         try:
-            data: bytes = await self._sandbox.fs.download_file(
+            data: bytes = await self._download_file(
                 sandbox_path_str(workspace_path),
                 self.state.timeouts.file_download_s,
             )
@@ -1176,7 +1211,7 @@ class DaytonaSandboxSession(BaseSandboxSession):
 
         workspace_path = await self._validate_path_access(path, for_write=True)
         try:
-            await self._sandbox.fs.upload_file(
+            await self._upload_file(
                 bytes(payload),
                 sandbox_path_str(workspace_path),
                 timeout=self.state.timeouts.file_upload_s,
@@ -1212,7 +1247,7 @@ class DaytonaSandboxSession(BaseSandboxSession):
     async def _run_persist_workspace_command(self, tar_cmd: str, tar_path: str) -> bytes:
         try:
             envs = await self._resolved_envs()
-            result = await self._sandbox.process.exec(
+            result = await self._workspace_exec(
                 tar_cmd,
                 env=envs or None,
                 timeout=self.state.timeouts.workspace_tar_s,
@@ -1220,22 +1255,19 @@ class DaytonaSandboxSession(BaseSandboxSession):
             if result.exit_code != 0:
                 raise WorkspaceArchiveReadError(
                     path=self._workspace_root_path(),
-                    context={"reason": "tar_failed", "output": result.result or ""},
+                    context={
+                        "reason": "tar_failed",
+                        "output": getattr(result, "result", None) or getattr(result, "output", ""),
+                    },
                     retryable=False,
                 )
-            return cast(
-                bytes,
-                await self._sandbox.fs.download_file(
-                    tar_path,
-                    self.state.timeouts.file_download_s,
-                ),
-            )
+            return await self._download_file(tar_path, self.state.timeouts.file_download_s)
         except WorkspaceArchiveReadError:
             raise
         except Exception as e:
             detail = _daytona_provider_error_detail(e)
             retryable, reason = _daytona_provider_retryability(e)
-            context: dict[str, object] = {"backend": "daytona"}
+            context: dict[str, object] = {"backend": self.state.type}
             if reason is not None:
                 context["reason"] = reason
             if detail:
@@ -1286,7 +1318,7 @@ class DaytonaSandboxSession(BaseSandboxSession):
                 snapshot_error = e
             finally:
                 try:
-                    await self._sandbox.process.exec(
+                    await self._workspace_exec(
                         f"rm -f -- {shlex.quote(tar_path)}",
                         timeout=self.state.timeouts.cleanup_s,
                     )
@@ -1364,12 +1396,12 @@ class DaytonaSandboxSession(BaseSandboxSession):
                 await self._clear_workspace_root_on_resume()
             await self.mkdir(root, parents=True)
             envs = await self._resolved_envs()
-            await self._sandbox.fs.upload_file(
+            await self._upload_file(
                 bytes(payload),
                 tar_path,
                 timeout=self.state.timeouts.file_upload_s,
             )
-            result = await self._sandbox.process.exec(
+            result = await self._workspace_exec(
                 f"tar -C {shlex.quote(root.as_posix())} -xf {shlex.quote(tar_path)}",
                 env=envs or None,
                 timeout=self.state.timeouts.workspace_tar_s,
@@ -1377,7 +1409,10 @@ class DaytonaSandboxSession(BaseSandboxSession):
             if result.exit_code != 0:
                 raise WorkspaceArchiveWriteError(
                     path=root,
-                    context={"reason": "tar_extract_failed", "output": result.result or ""},
+                    context={
+                        "reason": "tar_extract_failed",
+                        "output": getattr(result, "result", None) or getattr(result, "output", ""),
+                    },
                 )
         except WorkspaceArchiveWriteError:
             raise
@@ -1386,13 +1421,45 @@ class DaytonaSandboxSession(BaseSandboxSession):
         finally:
             try:
                 envs = await self._resolved_envs()
-                await self._sandbox.process.exec(
+                await self._workspace_exec(
                     f"rm -f -- {shlex.quote(tar_path)}",
                     env=envs or None,
                     timeout=self.state.timeouts.cleanup_s,
                 )
             except Exception:
                 pass
+
+
+class DaytonaSandboxSession(_DaytonaSession):
+    """Daytona-backed sandbox session implementation."""
+
+    state: DaytonaSandboxSessionState
+
+    def __init__(self, *, state: DaytonaSandboxSessionState, sandbox: Any) -> None:
+        super().__init__(state=state, sandbox=sandbox)
+
+    async def start(self) -> None:
+        if self._backend_action == "paused":
+            await self._sandbox.start(timeout=self.state.start_timeout)
+            self._backend_action = "started"
+        try:
+            await super().start()
+        except BaseException:
+            # Failed context entry skips __aexit__, even if snapshot lookup already opened storage.
+            if self.state._requires_local_read():
+                await self._rollback_failed_start(retained=self._backend_action != "created")
+            raise
+        self._backend_action = None
+        self._startup_failed = False
+
+    @classmethod
+    def from_state(
+        cls,
+        state: DaytonaSandboxSessionState,
+        *,
+        sandbox: Any,
+    ) -> DaytonaSandboxSession:
+        return cls(state=state, sandbox=sandbox)
 
 
 class DaytonaSandboxClient(BaseSandboxClient[DaytonaSandboxClientOptions]):
