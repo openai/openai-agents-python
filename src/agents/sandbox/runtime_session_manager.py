@@ -519,6 +519,7 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
     ) -> None:
         nested = _nested_workspaces.get()
         self._parents = nested.archives if nested is not None else ()
+        self._refused_children: dict[int, tuple[dict[str, Any], Dependencies | None]] = {}
         self._peers = (
             tuple(peer for peer in nested.peers if peer is not run_state) if nested else ()
         )
@@ -723,7 +724,7 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
 
     def _nested_run_uses_seed(self) -> bool:
         pending = list(self._pending_peers())
-        if not pending and not self._parents:
+        if not pending and not self._parents and not self._refused_children:
             return False
         seeds = [
             _WorkspaceArchive.live(resource.session)
@@ -740,28 +741,34 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             for parent in self._parents
         ):
             return True
+        # A refused batch can also hold a newly paused result outside the state tree.
+        sandboxes = self._refused_children.copy()
         while pending:
             child = pending.pop()
             pending.extend(child._child_checkpoints(active_only=True))
-            sandbox = child._sandbox
-            if not sandbox:
-                continue
-            entries = sandbox.get("sessions_by_agent")
-            sessions = list(entries.values()) if isinstance(entries, dict) else []
-            sessions.append(sandbox.get("session_state"))
-            for entry in sessions:
-                payload = self._session_payload_from_entry(entry)
-                raw = payload.get("snapshot") if payload is not None else None
-                if not isinstance(raw, dict) or raw.get("type") not in ("local", "remote"):
-                    continue
-                snapshot = SnapshotBase.parse(raw)
-                archive = _WorkspaceArchive.capture(snapshot, None, None)
+            if child._sandbox:
+                sandboxes.setdefault(id(child._sandbox), (child._sandbox, None))
+        for sandbox, bindings in sandboxes.values():
+            for snapshot, root in _saved_snapshots(
+                sandbox, types=("local", "remote"), defer_invalid=bool(self._refused_children)
+            ):
+                archive = _WorkspaceArchive.capture(snapshot, bindings, None)
                 for seed in seeds:
                     # Child bindings may resolve to the same store under a different key.
                     if isinstance(snapshot, RemoteSnapshot) and isinstance(
                         seed.snapshot, RemoteSnapshot
                     ):
-                        if snapshot.id == seed.snapshot.id:
+                        if snapshot.id != seed.snapshot.id:
+                            continue
+                        # A refused batch has not dispatched any child. Only a known distinct
+                        # store can rule out a shared seed during the parent's failed cleanup.
+                        if (
+                            archive.store is None
+                            or seed.store is None
+                            or archive.store is seed.store
+                        ):
+                            return True
+                        if seed.shared_root is not None and seed.shared_root == root:
                             return True
                     elif archive.conflicts(seed) or seed.conflicts(archive):
                         return True
@@ -1910,3 +1917,56 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
         if isinstance(session_state, dict):
             return session_state
         return entry
+
+
+def _saved_snapshots(
+    sandbox: dict[str, Any], *, types: tuple[str, ...], defer_invalid: bool
+) -> Iterator[tuple[SnapshotBase, str | None]]:
+    entries = sandbox.get("sessions_by_agent")
+    sessions = list(entries.values()) if isinstance(entries, dict) else []
+    sessions.append(sandbox.get("session_state"))
+    for entry in sessions:
+        try:
+            payload = SandboxRuntimeSessionManager._session_payload_from_entry(entry)
+            if payload is None:
+                continue
+            raw = payload.get("snapshot")
+            if not isinstance(raw, dict) or raw.get("type") not in types:
+                continue
+            snapshot = SnapshotBase.parse(raw)
+        except ValueError:
+            # A refusal must leave invalid data to the client's redacted deserializer.
+            if defer_invalid:
+                continue
+            raise
+        yield snapshot, _shared_root(payload)
+
+
+def _check_sibling_snapshot_sources(
+    children: list[tuple[dict[str, Any], SandboxRunConfig]],
+) -> None:
+    """Compare saved remote archives using the bindings each child will resume with."""
+    sources: dict[str, list[tuple[int, _WorkspaceArchive]]] = {}
+    # Resume clones the template without carrying any factory's cached value.
+    bindings = [
+        (sandbox, config.client._dependencies.clone())
+        for sandbox, config in children
+        if config.session is None
+        and config.client is not None
+        and config.client._dependencies is not None
+    ]
+    for index, (sandbox, dependencies) in enumerate(bindings):
+        for snapshot, root in _saved_snapshots(sandbox, types=("remote",), defer_invalid=True):
+            archive = _WorkspaceArchive.capture(snapshot, dependencies, root)
+            peers = sources.setdefault(snapshot.id, [])
+            for owner, peer in peers:
+                if owner == index or not archive.conflicts(peer):
+                    continue
+                manager = _active_manager.get()
+                if manager is not None:
+                    manager._refused_children = {id(data): (data, deps) for data, deps in bindings}
+                raise _AgentToolCheckpointError(
+                    "Cannot resume independent agent tools from the same remote snapshot. "
+                    "Restore the original stores or start a new run with distinct snapshots."
+                )
+            peers.append((index, archive))

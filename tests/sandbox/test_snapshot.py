@@ -16,7 +16,16 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import PrivateAttr, ValidationError
 
-from agents import Agent, ComputerProvider, ComputerTool, RunConfig, Runner, RunState, UserError
+from agents import (
+    Agent,
+    ComputerProvider,
+    ComputerTool,
+    RunConfig,
+    Runner,
+    RunState,
+    ToolExecutionConfig,
+    UserError,
+)
 from agents.decorators import tool
 from agents.sandbox import (
     LocalSnapshotSpec,
@@ -2218,6 +2227,347 @@ async def test_delayed_reader_sees_settled_snapshot_outcome(
             assert contents is not None and contents.read() == b"edited"
     else:
         assert archive.read_bytes() == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pause_again", [False, True])
+async def test_sibling_snapshot_retry_after_approval(pause_again: bool) -> None:
+    first, second = _FakeRemoteSnapshotClient(), _FakeRemoteSnapshotClient()
+    waiting = asyncio.Event()
+    calls: list[str] = []
+
+    def config(store: _FakeRemoteSnapshotClient) -> RunConfig:
+        return RunConfig(
+            tracing_disabled=True,
+            tool_execution=ToolExecutionConfig(max_function_tool_concurrency=1),
+            sandbox=SandboxRunConfig(
+                client=UnixLocalSandboxClient(
+                    dependencies=Dependencies.with_values({"store": store}),
+                    inherit_host_environment=False,
+                ),
+                snapshot=RemoteSnapshotSpec(client_dependency_key="store").build("project"),
+            ),
+        )
+
+    @tool(needs_approval=True)
+    def approve_work(name: str) -> str:
+        calls.append(name)
+        return name
+
+    async def wait_for_cancellation(_: object) -> ModelStep:
+        waiting.set()
+        await asyncio.Event().wait()
+        return ModelStep()
+
+    # After handoff the pending run retains its sandbox without reopening it on approval.
+    reviewer = Agent(
+        name="reviewer",
+        tools=[approve_work],
+        model=ScriptedModel(
+            [
+                [get_function_tool_call("approve_work", '{"name":"alpha"}', call_id="first")],
+                [get_function_tool_call("approve_work", '{"name":"later"}', call_id="later")]
+                if pause_again
+                else ModelStep.respond(wait_for_cancellation),
+                [assistant_message("done")],
+            ]
+        ),
+    )
+    alpha = SandboxAgent(
+        name="alpha",
+        handoffs=[reviewer],
+        model=ScriptedModel([[get_handoff_tool_call(reviewer)]]),
+    )
+    beta = SandboxAgent(
+        name="beta",
+        tools=[approve_work],
+        tool_use_behavior="stop_on_first_tool",
+        model=ScriptedModel(
+            [[get_function_tool_call("approve_work", '{"name":"beta"}', call_id="second")]]
+        ),
+    )
+    fail_next_input = False
+
+    def beta_input(_: object) -> str:
+        nonlocal fail_next_input
+        if fail_next_input:
+            fail_next_input = False
+            raise UserError("beta input unavailable")
+        return "go"
+
+    parent = Agent(
+        name="parent",
+        tools=[
+            alpha.as_tool("alpha", "Alpha", run_config=config(first)),
+            beta.as_tool("beta", "Beta", input_builder=beta_input, failure_error_function=None),
+        ],
+        tool_use_behavior="stop_on_first_tool",
+        model=ScriptedModel(
+            [
+                [
+                    get_function_tool_call(name, '{"input":"go"}', call_id=name)
+                    for name in ("alpha", "beta")
+                ]
+            ]
+        ),
+    )
+    pause = await Runner.run(parent, "go", run_config=config(second))
+    state = pause.to_state()
+    questions = {item.agent.name: item for item in state.get_interruptions()}
+    state.approve(questions["reviewer"])
+    if pause_again:
+        # Alpha publishes another interruption before beta fails the same batch.
+        state.approve(questions["beta"])
+        fail_next_input = True
+        with pytest.raises(UserError, match="beta input unavailable"):
+            await Runner.run(parent, state, run_config=config(second))
+    else:
+        task = asyncio.create_task(Runner.run(parent, state, run_config=config(second)))
+        try:
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        state.approve(questions["beta"])
+    assert calls == ["alpha"]
+    before = (first.downloads.copy(), first.uploads.copy())
+    with pytest.raises(UserError, match="same remote snapshot"):
+        await Runner.run(parent, state, run_config=config(first))
+    assert (first.downloads, first.uploads) == before
+    assert calls == ["alpha"]
+    downloads = len(second.downloads)
+    await Runner.run(parent, state, run_config=config(second))
+    assert calls == ["alpha", "beta"]
+    assert second.downloads[downloads:] == ["project"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "partial",
+        "streamed",
+        "separate",
+        "shared",
+        "distinct_ids",
+        "aliases",
+        "malformed",
+        "committed",
+        "sandbox_parent",
+    ],
+)
+async def test_sibling_remote_snapshot_resume(
+    tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    stores = [_FakeRemoteSnapshotClient(), _FakeRemoteSnapshotClient()]
+    roots: dict[str, Path] = {}
+    reads: dict[str, str] = {}
+    resumed: list[str] = []
+    streamed = case == "streamed"
+    parent_store = _FakeRemoteSnapshotClient() if case == "sandbox_parent" else None
+
+    def config(name: str, store: _FakeRemoteSnapshotClient, *, fresh: bool) -> RunConfig:
+        # Observe real session restoration and keep the storage boundary offline.
+        class Client(UnixLocalSandboxClient):
+            async def resume(self, state: SandboxSessionState) -> SandboxSession:
+                resumed.append(name)
+                return await super().resume(state)
+
+        def observe(event: SandboxSessionEvent, session: BaseSandboxSession) -> None:
+            if event.op == "start" and event.phase == "finish":
+                root = Path(session.state.manifest.root)
+                roots[name] = root
+                if fresh:
+                    (root / "note").write_text("common" if case == "shared" else name)
+
+        key = name if streamed else "store"
+        snapshot_id = name if case == "distinct_ids" else "project"
+        client = Client(
+            dependencies=Dependencies.with_values({key: store}),
+            instrumentation=Instrumentation(sinks=[CallbackSink(observe)]),
+            inherit_host_environment=False,
+        )
+        return RunConfig(
+            tracing_disabled=True,
+            tool_execution=ToolExecutionConfig(max_function_tool_concurrency=1)
+            if case in ("partial", "shared")
+            else None,
+            sandbox=SandboxRunConfig(
+                client=client,
+                snapshot=RemoteSnapshotSpec(client_dependency_key=key).build(snapshot_id)
+                if fresh
+                else None,
+            ),
+        )
+
+    def worker(name: str, override: RunConfig | None):
+        @tool(needs_approval=True)
+        def read() -> str:
+            reads[name] = (roots[name] / "note").read_text()
+            return reads[name]
+
+        manifest = Manifest()
+        if case in ("shared", "aliases"):
+            manifest = Manifest(root=str(tmp_path / ("shared" if case == "shared" else name)))
+        child = SandboxAgent(
+            name=name,
+            default_manifest=manifest,
+            tools=[read],
+            tool_use_behavior="stop_on_first_tool",
+            model=ScriptedModel([[get_function_tool_call("read", "{}", call_id=f"read-{name}")]]),
+        )
+        return child.as_tool(
+            name, name, run_config=override, on_stream=(lambda _: None) if streamed else None
+        )
+
+    def parent_config(*, fresh: bool) -> RunConfig:
+        if parent_store is not None:
+            return config("parent", parent_store, fresh=fresh)
+        return config("alpha", stores[0], fresh=fresh)
+
+    def parent(*, fresh: bool, separate: bool) -> Agent:
+        other = stores[1] if separate else stores[0]
+        alpha_config = config("alpha", stores[0], fresh=fresh) if parent_store is not None else None
+        parent_type = SandboxAgent if parent_store is not None else Agent
+        return parent_type(
+            name="parent",
+            tools=[
+                worker("alpha", alpha_config),
+                worker("beta", config("beta", other, fresh=fresh)),
+            ],
+            tool_use_behavior="stop_on_first_tool",
+            model=ScriptedModel(
+                [
+                    [
+                        get_function_tool_call(name, '{"input":"go"}', call_id=name)
+                        for name in ("alpha", "beta")
+                    ]
+                ]
+            ),
+        )
+
+    pause = await Runner.run(
+        parent(fresh=True, separate=case not in ("shared", "distinct_ids")),
+        "go",
+        run_config=parent_config(fresh=True),
+    )
+    assert len(pause.interruptions) == 2
+    agent = parent(fresh=False, separate=case in ("separate", "committed"))
+    saved = pause.to_state().to_string()
+    if case == "sandbox_parent":
+        # The current entry is valid. A stale fallback must not derail parent recovery.
+        checkpoint = json.loads(saved)
+        fallback = checkpoint["last_processed_response"]["functions"][0]["agent_run_state"][
+            "sandbox"
+        ]["session_state"]
+        fallback["snapshot"]["client_dependency_key"] = {"invalid": "synthetic-sentinel"}
+        saved = json.dumps(checkpoint)
+    if case in ("partial", "streamed"):
+        # Exercise each saved session representation without its duplicate.
+        checkpoint = json.loads(saved)
+        for call in checkpoint["last_processed_response"]["functions"]:
+            sandbox = call["agent_run_state"]["sandbox"]
+            if case == "partial":
+                # Legacy session-only checkpoints use the current agent name.
+                sandbox.pop("sessions_by_agent")
+                sandbox.pop("current_agent_key")
+            else:
+                sandbox.pop("session_state")
+        saved = json.dumps(checkpoint)
+    run_config = parent_config(fresh=False)
+    if case == "malformed":
+        # Leave invalid saved input to the session deserializer until a child is approved.
+        def invalidate_snapshot(data: dict[str, Any]) -> dict[str, Any]:
+            if data.get("type") == "remote":
+                data["client_dependency_key"] = {"invalid": "synthetic-sentinel"}
+            return data
+
+        saved = json.dumps(json.loads(saved, object_hook=invalidate_snapshot))
+        assert "synthetic-sentinel" in saved
+        deferred = await RunState.from_string(agent, saved)
+        result = await Runner.run(agent, deferred, run_config=run_config)
+        assert len(result.interruptions) == 2
+        assert not resumed and not reads
+        return
+
+    state = await RunState.from_string(agent, saved)
+    for question in state.get_interruptions():
+        if case not in ("partial", "aliases") or question.agent.name == "beta":
+            state.approve(question)
+    if case == "committed":
+        # Stop after the missing-tool formatter commits, before any child starts.
+        # A scripted model cannot suspend the parent at this dispatch boundary.
+        from agents.run_internal.run_cancellation import _run_with_cancellation
+
+        alpha = agent.tools.pop(0)
+        run_config.tool_not_found_behavior = "return_error_to_model"
+        run_config.tool_error_formatter = lambda _: "alpha unavailable"
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "agents.run_internal.turn_resolution._execute_tool_plan",
+                AsyncMock(side_effect=RuntimeError("dispatch interrupted")),
+            )
+            with pytest.raises(RuntimeError, match="dispatch interrupted"):
+                await _run_with_cancellation(
+                    lambda: Runner.run(agent, state, run_config=run_config)
+                )
+        assert not resumed and not reads
+
+        # Alpha's retained cache no longer owns a restore, even if its wrapper returns.
+        agent.tools.insert(0, alpha)
+        result = await Runner.run(agent, state, run_config=config("alpha", stores[1], fresh=False))
+        assert [getattr(item, "output", None) for item in result.new_items].count(
+            "alpha unavailable"
+        ) == 1
+        assert resumed == ["beta"]
+        assert reads == {"beta": "beta"}
+        return
+
+    if case == "aliases":
+        # Simulate filesystem equivalence on a different worker without creating links.
+        monkeypatch.setattr(
+            "agents.sandbox.runtime_session_manager._same_workspace", lambda *_: True
+        )
+
+    async def finish() -> None:
+        if streamed:
+            result = Runner.run_streamed(agent, state, run_config=run_config)
+            async for _ in result.stream_events():
+                pass
+        else:
+            await Runner.run(agent, state, run_config=run_config)
+
+    if case in ("separate", "shared", "distinct_ids"):
+        await finish()
+        assert reads == {name: "common" if case == "shared" else name for name in ("alpha", "beta")}
+        return
+
+    assert all(list(store._stored) == ["project"] for store in stores)
+    before = [
+        (store.uploads.copy(), store.downloads.copy(), store.exists_calls.copy())
+        for store in stores
+    ]
+    for attempt in range(2):
+        if case == "partial" and attempt == 1:
+            # A missing tool still owns its pending workspace until its output commits.
+            agent.tools = agent.tools[1:]
+            run_config.tool_not_found_behavior = "return_error_to_model"
+        with pytest.raises(UserError, match="same remote snapshot"):
+            await finish()
+        assert "synthetic-sentinel" not in caplog.text
+        assert resumed == (["parent"] * (attempt + 1) if parent_store is not None else [])
+        assert not reads
+        assert [(store.uploads, store.downloads, store.exists_calls) for store in stores] == before
+
+    # Correcting the bindings must recover both original workspaces after repeated failures.
+    corrected = parent(fresh=False, separate=True)
+    restored = await RunState.from_string(corrected, state.to_string())
+    for item in restored.get_interruptions():
+        if case in ("partial", "aliases") and item.agent.name == "alpha":
+            restored.approve(item)
+    await Runner.run(corrected, restored, run_config=run_config)
+    assert reads == {"alpha": "alpha", "beta": "beta"}
 
 
 @pytest.mark.asyncio
