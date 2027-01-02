@@ -20,18 +20,16 @@ Ensure work is only marked complete after formatting, linting, type checking, an
 7. If any command fails, fix the issue, rerun the script, and report the failing output.
 8. Confirm completion only when all commands succeed with no remaining issues.
 
-## Start condition and host capacity
+## When to start
 
 - During iterative review, use only focused tests and a narrowly targeted static check when the changed typing boundary requires one. Defer repository-wide `make typecheck` and the rest of this complete stack until review is clean.
-- Immediately before starting the complete stack, use available read-only task or process evidence to check whether another repository-wide test, typecheck, build, examples runner, or integration command is already active on the same host.
-- When concrete contention is visible, continue useful non-heavy work such as review, remediation, evidence preparation, or focused checks, then check again later. Do not create or wait on a repository lock, host-wide mutex, or sentinel file.
-- Start automatically once review is clean, the diff is stable, and observable host capacity is available. Do not require a user-triggered `finalize` message. If host telemetry is unavailable, do not block solely because capacity cannot be measured.
+- Start automatically once review is clean and the diff is stable. Do not inspect host load, poll other jobs, create or wait on a scheduling lock or sentinel file, or require a user-triggered `finalize` message.
 
 ## Codex execution policy
 
-Repository verification and all child processes must remain in the normal Codex workspace sandbox. Never request elevated sandbox permissions for the verification wrapper, and never retry the wrapper with broader host access after a failure.
+Keep focused tests, reproductions, benchmarks, verification scripts, and their child processes in the normal Codex workspace sandbox. Never request elevated permissions for these checks or retry them with broader host access. Run authorized Git operations separately so their permissions cannot extend to verification. If a check is blocked, use an equivalent in-sandbox check when available and report any remaining gap. A partial check cannot satisfy a required gate.
 
-On macOS, tests marked `requires_native_macos_sandbox` need to start their own `sandbox-exec` process. The Codex command sets `OPENAI_AGENTS_TEST_IN_CODEX_SANDBOX=1`, which skips only that marker before nested sandbox creation. All other tests remain enabled. Ordinary local and CI runs do not set this variable and therefore keep the marked tests enabled.
+On macOS, tests marked `requires_native_macos_sandbox` need to start their own `sandbox-exec` process. For focused pytest runs as well as the full stack, remove the inherited `OPENAI_API_KEY` and set `OPENAI_AGENTS_TEST_IN_CODEX_SANDBOX=1`. This skips only that marker before nested sandbox creation. All other tests remain enabled. Ordinary local and CI runs do not set this variable and therefore keep the marked tests enabled.
 
 The marked tests run separately on a disposable GitHub-hosted macOS runner. If that trusted runner is unavailable, report the missing native-macOS coverage; do not compensate by weakening the Codex sandbox boundary.
 

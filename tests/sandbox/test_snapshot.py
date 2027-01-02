@@ -287,31 +287,21 @@ def test_snapshot_subclasses_require_type_discriminator_default() -> None:
 
 
 class _PersistTrackingSession(BaseSandboxSession):
-    def __init__(self, snapshot: SnapshotBase, *, workspace_root: Path) -> None:
-        self.state = TestSessionState(
-            manifest=Manifest(root=str(workspace_root)),
-            snapshot=snapshot,
-        )
+    # Scripted sessions skip the persistence and archive cleanup exercised by stop().
+    def __init__(self, snapshot: SnapshotBase) -> None:
+        self.state = TestSessionState(manifest=Manifest(), snapshot=snapshot)
         self.persist_workspace_calls = 0
-        self.persist_payload = b"tracked"
+        self.archive = _TrackingBytesIO(b"tracked")
+
+    def _should_compute_snapshot_fingerprint_on_persist(self) -> bool:
+        return False
 
     async def _exec_internal(
         self,
         *command: str | Path,
         timeout: float | None = None,
     ) -> ExecResult:
-        _ = timeout
-        process = await asyncio.create_subprocess_exec(
-            *(str(part) for part in command),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await process.communicate()
-        return ExecResult(
-            stdout=stdout or b"",
-            stderr=stderr or b"",
-            exit_code=process.returncode or 0,
-        )
+        pytest.fail("In-memory snapshot persistence must not execute workspace commands.")
 
     async def read(self, path: Path, *, user: object = None) -> io.IOBase:
         _ = (path, user)
@@ -326,7 +316,7 @@ class _PersistTrackingSession(BaseSandboxSession):
 
     async def persist_workspace(self) -> io.IOBase:
         self.persist_workspace_calls += 1
-        return io.BytesIO(self.persist_payload)
+        return self.archive
 
     async def hydrate_workspace(self, data: io.IOBase) -> None:
         _ = data
@@ -427,19 +417,9 @@ class _ResumeTrackingSession(BaseSandboxSession):
         self.clear_calls += 1
 
 
-class _ClosingPersistTrackingSession(_PersistTrackingSession):
-    def __init__(self, snapshot: SnapshotBase, *, workspace_root: Path) -> None:
-        super().__init__(snapshot, workspace_root=workspace_root)
-        self.archive = _TrackingBytesIO(self.persist_payload)
-
-    async def persist_workspace(self) -> io.IOBase:
-        self.persist_workspace_calls += 1
-        return self.archive
-
-
 @pytest.mark.asyncio
-async def test_noop_snapshot_stop_skips_workspace_persist(tmp_path: Path) -> None:
-    session = _PersistTrackingSession(NoopSnapshot(id="noop"), workspace_root=tmp_path)
+async def test_noop_snapshot_stop_skips_workspace_persist() -> None:
+    session = _PersistTrackingSession(NoopSnapshot(id="noop"))
 
     await session.stop()
 
@@ -447,9 +427,9 @@ async def test_noop_snapshot_stop_skips_workspace_persist(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_non_noop_snapshot_stop_persists_workspace(tmp_path: Path) -> None:
+async def test_non_noop_snapshot_stop_persists_workspace() -> None:
     snapshot = TestNoopSnapshot(id="custom-snapshot")
-    session = _PersistTrackingSession(snapshot, workspace_root=tmp_path)
+    session = _PersistTrackingSession(snapshot)
 
     await session.stop()
 
@@ -457,9 +437,9 @@ async def test_non_noop_snapshot_stop_persists_workspace(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
-async def test_stop_closes_persisted_workspace_archive(tmp_path: Path) -> None:
+async def test_stop_closes_persisted_workspace_archive() -> None:
     snapshot = TestNoopSnapshot(id="custom-snapshot")
-    session = _ClosingPersistTrackingSession(snapshot, workspace_root=tmp_path)
+    session = _PersistTrackingSession(snapshot)
 
     await session.stop()
 
@@ -471,7 +451,7 @@ async def test_stop_closes_persisted_workspace_archive(tmp_path: Path) -> None:
 async def test_non_noop_snapshot_stop_records_snapshot_fingerprint(tmp_path: Path) -> None:
     (tmp_path / "tracked.txt").write_bytes(b"tracked")
     snapshot = TestNoopSnapshot(id="custom-snapshot")
-    session = _PersistTrackingSession(snapshot, workspace_root=tmp_path)
+    session = _ResumeTrackingSession(snapshot=snapshot, workspace_root=tmp_path)
 
     await session.stop()
 
@@ -1700,7 +1680,6 @@ async def test_session_set_dependencies_passes_remote_snapshot_client() -> None:
     client = _FakeRemoteSnapshotClient()
     session = _PersistTrackingSession(
         RemoteSnapshot(id="snap-123", client_dependency_key="tests.remote_snapshot_client"),
-        workspace_root=Path("/tmp/test-session-deps"),
     )
 
     session.set_dependencies(Dependencies().bind_value("tests.remote_snapshot_client", client))
@@ -1715,7 +1694,6 @@ async def test_sandbox_session_set_dependencies_delegates_to_inner_session() -> 
     client = _FakeRemoteSnapshotClient()
     inner = _PersistTrackingSession(
         RemoteSnapshot(id="snap-123", client_dependency_key="tests.remote_snapshot_client"),
-        workspace_root=Path("/tmp/test-session-wrapper-deps"),
     )
     session = SandboxSession(inner)
 

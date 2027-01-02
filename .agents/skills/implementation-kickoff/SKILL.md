@@ -11,6 +11,7 @@ Use this skill when the user directly requests implementation with it. Keep the 
 
 - The user's explicit invocation satisfies the approval rule in [AGENTS.md](../../../AGENTS.md#authority-and-workflow) for fetching, creating and entering one dedicated worktree, rebasing or replaying task-owned changes, creating and switching to the final local branch, staging shipped files and making one local commit. Record this once in existing notes and reuse it after pauses, review fixes and base refreshes. It never authorizes push, pull-request creation, or any GitHub mutation.
 - A clear implementation request needs no separate plan sign-off or repeated Git confirmation. Plan and establish the scope contract first. Respect explicit limits, investigation-only requests, unresolved consequential choices and separate host or execution permissions. Ask only about the specific missing decision or authority.
+- Apply the [remote Git deadline](../../../AGENTS.md#authority-and-workflow) to every fetch and remote branch lookup, including retries and the final base check. If a lookup times out, leave the worktree detached until you can verify branch availability.
 - Use read-only GitHub access when remote PR evidence is required.
 - Preserve unrelated and user-owned changes. Do not remove an existing worktree or rewrite an existing branch to make room for this workflow.
 
