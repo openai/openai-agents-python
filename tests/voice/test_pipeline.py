@@ -974,10 +974,13 @@ async def test_voicepipeline_run_single_turn() -> None:
     [
         ("आपका ऑर्डर आज भेज दिया गया है।", "यह कल पहुँचेगा।"),
         ("আপনার অর্ডার আজ পাঠানো হয়েছে।", "এটি কাল পৌঁছাবে।"),
+        ("آپ کا آرڈر آج بھیج دیا گیا ہے۔", "یہ کل پہنچے گا۔"),
+        ("هل تريد تتبع طلبك الحالي؟", "أم تريد إلغاء الطلب؟"),
+        ("Ձեր պատվերն այսօր ուղարկվել է։", "Այն կհասնի վաղը։"),
     ],
-    ids=["hindi", "bengali"],
+    ids=["hindi", "bengali", "urdu", "arabic", "armenian"],
 )
-async def test_voicepipeline_streams_audio_before_a_danda_turn_finishes(
+async def test_voicepipeline_streams_audio_before_the_turn_finishes(
     first: str, second: str
 ) -> None:
     audio_received = asyncio.Event()

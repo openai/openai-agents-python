@@ -153,6 +153,16 @@ def test_quoted_sentence_boundaries_can_span_streamed_deltas() -> None:
     assert _stream(f"{question}\t{answer} Next", chunk_size=1) == [question, answer, "Next"]
 
 
+def test_streamed_urdu_keeps_unspaced_abbreviations_intact() -> None:
+    sentence = "انہوں نے گزشتہ سال پی۔ایچ۔ڈی مکمل کی۔"
+    assert _stream(sentence + " اگلا", chunk_size=1) == [sentence, "اگلا"]
+
+
+def test_streamed_arabic_question_keeps_closing_guillemet() -> None:
+    question = "«هل تريد تتبع طلبك الحالي؟»"
+    assert _stream(question + " أخبرني", chunk_size=1) == [question, "أخبرني"]
+
+
 @pytest.mark.parametrize("ending", ["॥", "।।"], ids=["double_danda", "repeated_danda"])
 def test_streamed_danda_keeps_closing_marks_without_a_space(ending: str) -> None:
     sentence = f"उसने कहा, “यह पूरा वाक्य है{ending}”"
