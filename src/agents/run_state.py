@@ -3587,6 +3587,20 @@ def _validate_nested_checkpoint(functions: Sequence[ToolRunFunction], scope_id: 
             )
 
 
+def _retirement_source(state: RunState[Any, Any], tool: FunctionTool) -> Agent[Any] | None:
+    """Find the previous response owner without invoking tool discovery on a handoff."""
+    root = state._starting_agent
+    if root is None or tool.is_enabled is not True:
+        return None
+    sources = [agent for agent in _iter_agent_graph(root) if any(t is tool for t in agent.tools)]
+    if len(sources) != 1:
+        return None
+    ambiguous = _get_ambiguous_agent_ids(root)
+    if id(sources[0]) in ambiguous or id(tool._agent_instance) in ambiguous:
+        return None
+    return sources[0]
+
+
 def _serialize_pending_nested_agent_tool_runs(
     *,
     parent_state: RunState[Any, Any],
@@ -3614,9 +3628,15 @@ def _serialize_pending_nested_agent_tool_runs(
             # A completed producer has no nested RunState to identify its workspace owner.
             agent = function_run.function_tool._agent_instance
             owner = (agent_identity_keys_by_id or {}).get(id(agent))
-            if owner is None:
+            if receipt.get("storage") == "retired":
+                source = _retirement_source(parent_state, function_run.function_tool)
+                source_key = (agent_identity_keys_by_id or {}).get(id(source))
+                if owner is not None and source_key is not None:
+                    entry["sibling_fork"] = dict(receipt, owner=owner, source=source_key)
+            elif owner is not None:
+                entry["sibling_fork"] = dict(receipt, owner=owner)
+            else:
                 raise _UnresolvedComponentOwner("Cannot identify the nested sandbox agent tool.")
-            entry["sibling_fork"] = dict(receipt, owner=owner)
         tool_call = getattr(function_run, "tool_call", None)
         if not isinstance(tool_call, ResponseFunctionToolCall):
             continue
@@ -3984,6 +4004,7 @@ async def _deserialize_processed_response(
     agent_map: dict[str, Agent[Any]],
     *,
     agent_identity_map: Mapping[str, Agent[Any]] | None = None,
+    advanced_turn: bool = False,
     scope_id: str | None = None,
     context_deserializer: ContextDeserializer | None = None,
     staged_contexts: _StagedContexts | None = None,
@@ -4183,8 +4204,27 @@ async def _deserialize_processed_response(
                 tool_name = _resolve_function_tool_name(entry)
                 function_tool = tools_map.get(tool_name) if tool_name else None
                 has_fork = "sibling_fork" in entry
-                receipt = entry.get("sibling_fork")
-                owner = receipt.get("owner") if isinstance(receipt, Mapping) else None
+                raw_receipt = entry.get("sibling_fork")
+                receipt = raw_receipt if isinstance(raw_receipt, Mapping) else {}
+                owner = receipt.get("owner")
+                optional = receipt.get("storage") == "retired"
+                if advanced_turn and optional:
+                    # The delegate owns the next model call. Only the original static wrapper
+                    # can supply the storage binding for the previous response.
+                    source_key = receipt.get("source")
+                    source = (
+                        agent_identity_map.get(source_key)
+                        if agent_identity_map is not None and isinstance(source_key, str)
+                        else None
+                    )
+                    matches = [
+                        candidate
+                        for candidate in (source.tools if source is not None else ())
+                        if isinstance(candidate, FunctionTool)
+                        and candidate.is_enabled is True
+                        and get_function_tool_lookup_key_for_tool(candidate) == tool_name
+                    ]
+                    function_tool = matches[0] if len(matches) == 1 else None
                 if function_tool is None or (
                     has_fork
                     and (
@@ -4194,7 +4234,10 @@ async def _deserialize_processed_response(
                         or agent_identity_map.get(owner) is not function_tool._agent_instance
                     )
                 ):
-                    if has_fork or any(_protected_run_states(entry.get("agent_run_state"))):
+                    # A retired copy no longer supplies a checkpoint or competes for publication.
+                    if (has_fork and not optional) or any(
+                        _protected_run_states(entry.get("agent_run_state"))
+                    ):
                         raise validation_error_factory(
                             "Cannot restore a protected nested agent tool. Provide the matching "
                             "tool on the parent when loading the state, or retry the original "
@@ -5591,6 +5634,9 @@ async def _build_run_state_from_json(
             state._context,
             agent_map,
             agent_identity_map=agent_identity_map,
+            advanced_turn=bool(
+                current_step_data and current_step_data.get("type") == "next_step_run_again"
+            ),
             scope_id=state._agent_tool_state_scope_id,
             context_deserializer=context_deserializer,
             staged_contexts=staged_contexts,

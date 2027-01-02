@@ -1784,17 +1784,14 @@ class _FunctionToolBatchExecutor:
             else set()
         )
         # Inline approval decisions are final only after the batch settles.
-        interrupted = (
-            id(run)
-            for run in (*self.tool_runs, *self.deferred_agent_tools)
-            if id(run) in self.sibling_archives.seeds
-            and (
-                id(run) in active
-                or has_pending_agent_tool_run(
-                    peek_agent_tool_run_result(run.tool_call, scope_id=self.tool_state_scope_id)
+        interrupted: dict[int, object] = {}
+        for run in (*self.tool_runs, *self.deferred_agent_tools):
+            if id(run) in self.sibling_archives.seeds:
+                result = peek_agent_tool_run_result(
+                    run.tool_call, scope_id=self.tool_state_scope_id
                 )
-            )
-        )
+                if id(run) in active or has_pending_agent_tool_run(result):
+                    interrupted[id(run)] = result
         retained = self.output_items_by_tool_run.keys() if self.retryable else ()
         category_failure = self.sibling_category_failure
         if category_failure is None or not self.sibling_archives.writes:
@@ -1889,6 +1886,9 @@ class _FunctionToolBatchExecutor:
                     key = get_function_tool_lookup_key_for_call(run.tool_call)
                     enabled = tools.get(key) if key is not None else None
                     if enabled is None or enabled._agent_instance is not tool._agent_instance:
+                        if run._sibling_fork.get("storage") == "retired":
+                            run._sibling_fork.clear()
+                            continue
                         raise UserError(
                             "Restore the original sandbox tool to resume its checkpoint."
                         )
@@ -1899,14 +1899,22 @@ class _FunctionToolBatchExecutor:
                         run.tool_call, scope_id=self.tool_state_scope_id
                     )
                     child_config = resolve(self.config)
-                    self.sibling_archives.register(
-                        id(run),
-                        tool._agent_instance,
-                        child_config.sandbox if child_config else None,
-                        nested_result=result,
-                        may_pause=tool.needs_approval is not False,
-                        receipt=run._sibling_fork,
-                    )
+                    try:
+                        self.sibling_archives.register(
+                            id(run),
+                            tool._agent_instance,
+                            child_config,
+                            nested_result=result,
+                            may_pause=tool.needs_approval is not False,
+                            receipt=run._sibling_fork,
+                        )
+                    except UserError:
+                        # Optional cleanup cannot require restoring the old store configuration.
+                        if run._sibling_fork.get(
+                            "storage"
+                        ) != "retired" or has_pending_agent_tool_run(result):
+                            raise
+                        run._sibling_fork.clear()
         enabled_function_tool_ids = {id(tool) for tool in self.available_function_tools}
         configured_function_tool_ids = {
             id(tool)

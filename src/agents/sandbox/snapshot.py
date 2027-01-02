@@ -123,6 +123,9 @@ class LocalSnapshot(SnapshotBase):
         _ = dependencies
         return self._path().is_file()
 
+    async def _retire_sibling_snapshot(self, dependencies: Dependencies) -> None:
+        self._path().unlink(missing_ok=True)
+
     def _path(self) -> Path:
         return self.base_path / self._filename()
 
@@ -190,6 +193,13 @@ class RemoteSnapshot(SnapshotBase):
         check = await self._require_client_method("exists", dependencies)
         result = await _maybe_await(check(self.id))
         return bool(result)
+
+    async def _retire_sibling_snapshot(self, dependencies: Dependencies) -> None:
+        """Stores can opt into retiring SDK-owned temporary copies after successful resume."""
+        client = await dependencies.require(self.client_dependency_key, consumer="RemoteSnapshot")
+        retire = getattr(client, "delete_sibling_snapshot", None)
+        if callable(retire):
+            await _maybe_await(retire(self.id))
 
     async def _require_client_method(
         self, method_name: str, dependencies: Dependencies | None

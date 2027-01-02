@@ -3092,7 +3092,9 @@ async def resolve_interrupted_turn(
                 is not stale_function.function_tool._agent_instance
             )
         ):
-            raise UserError("Restore the original sandbox tool to resume its checkpoint.")
+            if stale_function._sibling_fork.get("storage") != "retired":
+                raise UserError("Restore the original sandbox tool to resume its checkpoint.")
+            stale_function._sibling_fork.clear()
         if current_function is not None:
             current_binding = current_function.function_tool._mcp_tool_binding
             missing_mcp_binding = (

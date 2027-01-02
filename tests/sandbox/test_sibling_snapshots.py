@@ -1443,7 +1443,13 @@ async def test_deferred_upload_keeps_protected_session_diagnostics_private() -> 
     with io.BytesIO() as data:
         workspace.staged = (state, data, bindings)
         with pytest.raises(SnapshotPersistError, match="protected mount configuration") as exc:
-            await workspace._publish(state, data, bindings, fork=True)
+            await workspace._publish(
+                state,
+                data,
+                bindings,
+                fork=True,
+                on_saved=lambda: pytest.fail("A failed upload must not confirm a save."),
+            )
     assert exc.value.__cause__ is None
     assert exc.value.__context__ is None
     assert "synthetic provider detail" not in repr(vars(exc.value))

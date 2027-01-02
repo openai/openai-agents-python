@@ -10,8 +10,8 @@ import sys
 import threading
 import unicodedata
 import uuid
-from collections.abc import Awaitable, Callable, Iterable, Iterator
-from contextlib import contextmanager, nullcontext, suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -33,7 +33,7 @@ from ..exceptions import (
     _SandboxSnapshotConflictError,
 )
 from ..logger import log_tool_action_warning, logger
-from ..run_config import SandboxArchiveLimits, SandboxConcurrencyLimits, SandboxRunConfig
+from ..run_config import RunConfig, SandboxArchiveLimits, SandboxConcurrencyLimits, SandboxRunConfig
 from ..run_context import TContext
 from ..run_internal.run_cancellation import (
     _in_run_scope,
@@ -41,8 +41,9 @@ from ..run_internal.run_cancellation import (
     _raise_if_stopped,
     _run_cleanup,
 )
-from ..run_state import RunState, _existing_child_state
+from ..run_state import RunState, _existing_child_state, _retirement_source
 from ..tracing import custom_span, get_current_trace
+from ..tracing.context import TraceCtxManager
 from ._mount_security import (
     _manifest_has_configured_mount_authority,
     _replace_protected_mount_error,
@@ -676,6 +677,107 @@ _nested_workspaces: ContextVar[_NestedWorkspaces | None] = ContextVar(
 )
 
 
+@dataclass
+class _RetiredFork:
+    snapshot: LocalSnapshot | RemoteSnapshot
+    bindings: Dependencies
+    receipt: dict[str, str]
+    tracing_disabled: bool
+
+    async def release(self) -> None:
+        self.receipt.clear()
+        # The run trace has already unwound. Opted-out callbacks must not inherit the caller.
+        with (
+            TraceCtxManager(
+                workflow_name="Sandbox snapshot cleanup",
+                trace_id=None,
+                group_id=None,
+                metadata=None,
+                tracing=None,
+                disabled=True,
+            )
+            if self.tracing_disabled
+            else nullcontext()
+        ):
+            dependencies = self.bindings.clone()
+            try:
+                await self.snapshot._retire_sibling_snapshot(dependencies)
+            finally:
+                await dependencies.aclose()
+
+
+_retired_forks: ContextVar[list[_RetiredFork] | None] = ContextVar(
+    "_retired_sibling_snapshots", default=None
+)
+
+
+def _resume_sibling_cleanup(state: RunState[Any], config: RunConfig) -> None:
+    """Recover pending retirement when a failed session append already advanced the turn."""
+    from ..run_internal.run_steps import NextStepRunAgain
+
+    response = state._last_processed_response
+    if response is None or not isinstance(state._current_step, NextStepRunAgain):
+        return
+    # This continuation skips the old function batch. Bind only its cleanup receipts,
+    # without dispatching a tool or re-evaluating an approval or enablement callback.
+    archives = _SiblingArchives()
+    for run in response.functions:
+        if run._sibling_fork.get("storage") != "retired":
+            continue
+        tool = run.function_tool
+        resolve = tool._resolve_agent_tool_run_config
+        if resolve is None or _retirement_source(state, tool) is None:
+            continue
+        child_config = resolve(config)
+        try:
+            archives.register(
+                id(run),
+                tool._agent_instance,
+                child_config,
+                nested_result=None,
+                may_pause=False,
+                receipt=run._sibling_fork,
+            )
+        except UserError:
+            # The old storage binding is optional once the named save has succeeded.
+            continue
+    for peer in archives.retired:
+        peer.queue_retirement()
+
+
+@asynccontextmanager
+async def _sibling_snapshot_cleanup(
+    state: RunState[Any] | None,
+    config: RunConfig,
+    *,
+    succeeded: Callable[[], bool] | None = None,
+) -> AsyncIterator[None]:
+    """Release disposable copies only after the outer runner accepts the result."""
+    parent = _retired_forks.get() if _nested_workspaces.get() is not None else None
+    retired: list[_RetiredFork] = []
+    token = _retired_forks.set(retired)
+    try:
+        if state is not None:
+            _resume_sibling_cleanup(state, config)
+        yield
+    finally:
+        _retired_forks.reset(token)
+    if not retired or (succeeded is not None and not succeeded()) or _owner_cancelled():
+        return
+    if config.tracing_disabled:
+        for fork in retired:
+            fork.tracing_disabled = True
+    if parent is not None:
+        parent.extend(retired)
+        return
+    for fork in retired:
+        try:
+            await fork.release()
+        except Exception:
+            # Provider errors may contain workspace details, including during dependency close.
+            logger.warning("Failed to retire a temporary sandbox snapshot")
+
+
 @contextmanager
 def _agent_tool_archives(
     child: Agent[Any], reader: tuple[_SiblingArchives, int] | None
@@ -722,6 +824,8 @@ class _SiblingWorkspace:
     batch: _SiblingArchives | None = field(default=None, repr=False)
     proof: uuid.UUID = field(default_factory=uuid.uuid4, repr=False)
     fallback: bool = False
+    temporary_bindings: Dependencies | None = field(default=None, repr=False)
+    tracing_disabled: bool = False
 
     def destination(self) -> str:
         # Knowing the public archive name must not reveal the proof needed to join it.
@@ -733,9 +837,33 @@ class _SiblingWorkspace:
             + b"\0"
             + os.fsencode(self.archive.shared_root or "")
         )
-        # Atomic saves can replace a symlink after issuance. Bind the configured
-        # destination, independent of what the filesystem resolves it to today.
+        # Bind the configured destination independently of symlink changes.
+        # Separate disposable captures from legacy and durable child checkpoints.
+        if self.temporary_bindings is not None:
+            binding = b"temporary-sibling\0" + binding
         return hashlib.sha256(binding).hexdigest()[:32]
+
+    def suppress_cleanup_trace(self) -> None:
+        # A shared capture can outlive the joining tool. Remember only its veto,
+        # never a trace context or permission to enable tracing.
+        self.tracing_disabled = True
+        if self.temporary_bindings is not None and self.receipt:
+            self.receipt["suppress_cleanup_trace"] = "true"
+
+    def queue_retirement(self) -> None:
+        retired = _retired_forks.get()
+        if (
+            retired is not None
+            and self.receipt
+            and self.temporary_bindings is not None
+            and isinstance(self.archive.snapshot, (LocalSnapshot, RemoteSnapshot))
+        ):
+            temporary = self.archive.snapshot.model_copy(update={"id": self.destination()})
+            retired.append(
+                _RetiredFork(
+                    temporary, self.temporary_bindings, self.receipt, self.tracing_disabled
+                )
+            )
 
     def may_share_after_pause(self) -> bool:
         # A separate reader may require seed protection even if the deferred peer shares it.
@@ -812,19 +940,27 @@ class _SiblingWorkspace:
 
     @redact_mount_error_data
     async def _publish(
-        self, state: SandboxSessionState, data: io.IOBase, bindings: Dependencies, *, fork: bool
+        self,
+        state: SandboxSessionState,
+        data: io.IOBase,
+        bindings: Dependencies,
+        *,
+        fork: bool,
+        on_saved: Callable[[], None],
     ) -> None:
+        self.temporary_bindings = bindings if fork else None
         destination = (
             state.snapshot.model_copy(update={"id": self.destination()}) if fork else state.snapshot
         )
         dependencies = bindings.clone()
         try:
             await destination.persist(data, dependencies=dependencies)
+            if destination != state.snapshot:
+                self.fork = destination.id
+                self.published(state.model_copy(update={"snapshot": destination}))
+            on_saved()
         finally:
             await dependencies.aclose()
-        if destination != state.snapshot:
-            self.fork = destination.id
-            self.published(state.model_copy(update={"snapshot": destination}))
 
     def published(self, state: SandboxSessionState, bindings: Dependencies | None = None) -> None:
         root = self.archive.shared_root
@@ -834,6 +970,10 @@ class _SiblingWorkspace:
         if self.fork == self.destination():
             if self.fallback and self.batch is not None and bindings is not None:
                 self.batch.fallbacks[self.fork] = (self, bindings)
+            if self.temporary_bindings is not None:
+                self.receipt["storage"] = "temporary"
+                if self.tracing_disabled:
+                    self.suppress_cleanup_trace()
             self.receipt.update(
                 root=root or "",
                 proof=self.proof.hex,
@@ -850,11 +990,14 @@ class _SiblingArchives:
         self.seeds: dict[int, _WorkspaceArchive] = {}
         self.shared: list[_SiblingWorkspace] = []
         self.gated: set[int] = set()
+        self.tracing_disabled: set[int] = set()
+        self.untraced_forks: set[str] = set()
         self.receipts: dict[int, dict[str, str]] = {}
         self.shareable: set[int] = set()
         self.writes: list[_WorkspaceArchive | _SiblingWorkspace] = []
         self.workspaces: list[tuple[_WorkspaceArchive, _SharedWorkspace]] = []
         self.fallbacks: dict[str, tuple[_SiblingWorkspace, Dependencies]] = {}
+        self.retired: list[_SiblingWorkspace] = []
         self.closed = False
 
     def saved(self, session: BaseSandboxSession, peer: _SiblingWorkspace | None) -> None:
@@ -911,11 +1054,36 @@ class _SiblingArchives:
         self.workspaces.append((archive, default))
         return default
 
+    @staticmethod
+    def _child_sessions(result: object) -> Iterator[dict[str, object]]:
+        state = _existing_child_state(result)
+        sandbox = (
+            state._sandbox if state is not None else getattr(result, "_sandbox_resume_state", None)
+        )
+        if sandbox:
+            entries = sandbox.get("sessions_by_agent")
+            sessions = (
+                entries.values() if isinstance(entries, dict) else (sandbox.get("session_state"),)
+            )
+            for entry in sessions:
+                payload = SandboxRuntimeSessionManager._session_payload_from_entry(entry)
+                if payload is not None:
+                    yield payload
+
     async def settle(
-        self, interrupted: Iterable[int], *, retained: Iterable[int], failed: Callable[[], bool]
+        self, interrupted: dict[int, object], *, retained: Iterable[int], failed: Callable[[], bool]
     ) -> None:
         waiting = [archive for call, archive in self.pending.items() if call in self.gated]
         reserved = [*waiting, *(self.seeds[call] for call in interrupted)]
+        # Client-only resumes can reserve a different seed. Keep the exact private ID
+        # while a child still references it, even after an independent named save.
+        paused = {
+            snapshot["id"]
+            for result in interrupted.values()
+            for payload in self._child_sessions(result)
+            if isinstance(snapshot := payload.get("snapshot"), dict)
+            and isinstance(snapshot.get("id"), str)
+        }
 
         def occupied(archive: _WorkspaceArchive, others: Iterable[_WorkspaceArchive]) -> bool:
             return any(
@@ -955,19 +1123,70 @@ class _SiblingArchives:
 
         # Only the previous winner competes without a new save. Other forks stay
         # available for their own readers until an independent save owns the name.
-        peers = {id(peer): peer for peer in self.shared}
+        peers = {id(peer): peer for peer in (*self.shared, *self.retired)}
         written = set(candidates)
         for peer, bindings in self.fallbacks.values():
             peers[id(peer)] = peer
             if peer.receipt and peer.receipt["purpose"] == "fallback":
                 candidates.setdefault(id(peer), (peer, bindings))
 
+        def retire(peer: _SiblingWorkspace) -> None:
+            if peer.receipt:
+                if peer.temporary_bindings is None:
+                    peer.receipt.clear()
+                else:
+                    # Keep the cleanup obligation until the outer run succeeds.
+                    peer.receipt["storage"] = "retired"
+
+        def supersede(peer: _SiblingWorkspace) -> None:
+            # Only a fresh joiner can still need the old binding.
+            if peer.archive.shared_root is not None and has_reader(peer.archive, waiting):
+                # A shared-only receipt already excludes promotion and uses a different ID.
+                if peer.receipt and peer.fallback:
+                    peer.receipt["purpose"] = "superseded"
+            else:
+                retire(peer)
+
+        # Retry skips completed tools. Update the durable winner at each successful
+        # write, even if a different destination later fails to publish.
+        def confirm(writer: _SiblingWorkspace, *, named: bool) -> None:
+            for other, _ in self.fallbacks.values():
+                if not other.receipt or not occupied(other.archive, (writer.archive,)):
+                    continue
+                if named:
+                    supersede(other)
+                elif other is writer:
+                    other.receipt["purpose"] = "fallback"
+                else:
+                    other.receipt["purpose"] = "standby"
+
+        # Direct writes already completed in stop order. A direct named save
+        # supersedes all deferred promotions for that name.
+        for key, (peer, _) in reversed(candidates.items()):
+            if peer.staged is None and key in written and not is_superseded(peer):
+                confirm(peer, named=False)
+        for peer, _ in self.fallbacks.values():
+            if is_superseded(peer):
+                supersede(peer)
+        for peer in peers.values():
+            if peer.tracing_disabled or peer.fork in self.untraced_forks:
+                peer.suppress_cleanup_trace()
+
         claimed: dict[int, _WorkspaceArchive] = {}
+        promotions: list[tuple[_SiblingWorkspace, Dependencies]] = []
+
+        def published(peer: _SiblingWorkspace, pending: bool, latest: bool) -> None:
+            if latest:
+                claimed[id(peer)] = peer.archive
+                confirm(peer, named=not pending)
+            elif peer.fallback and peer.receipt:
+                peer.receipt["purpose"] = "standby"
+
         for key, (peer, bindings) in candidates.items():
             peers[key] = peer
             superseded = is_superseded(peer)
             latest = not superseded and not occupied(peer.archive, claimed.values())
-            pending = has_reader(peer.archive, reserved)
+            pending = peer.fork in paused or has_reader(peer.archive, reserved)
             # A retained output will be skipped on retry. Keep its completed save
             # on a private fork until the remaining readers have used the seed.
             if failed() and (
@@ -984,7 +1203,11 @@ class _SiblingArchives:
                     continue
                 peer.fallback = pending and not superseded
                 try:
-                    await peer._publish(*peer.staged, fork=pending)
+                    await peer._publish(
+                        *peer.staged,
+                        fork=pending,
+                        on_saved=partial(published, peer, pending, latest),
+                    )
                 except Exception as error:
                     # Completed runs treat cleanup as best effort unless a continuation
                     # needs this workspace to resume safely.
@@ -994,18 +1217,25 @@ class _SiblingArchives:
                         logger, "Failed to save completed sandbox workspace", error
                     )
                     continue
-            elif latest and not pending and not failed():
-                manager = _active_manager.get()
-                if manager is not None and any(
-                    peer.archive.conflicts(parent)
-                    or (not parent.caller_owned and peer.archive.shares_workspace(parent))
-                    for parent in manager._archives()
-                ):
-                    raise UserError("Cannot replace a parent sandbox checkpoint.")
-                await peer.promote(bindings)
-            # A failed upload cannot displace a previously saved fallback.
-            if latest:
+            elif latest:
                 claimed[key] = peer.archive
+                if not pending and not failed():
+                    promotions.append((peer, bindings))
+
+        # Flush captures first. Unlike a saved fork, an in-memory capture cannot
+        # survive a failed promotion on a different destination.
+        for peer, bindings in promotions:
+            if failed():
+                break
+            manager = _active_manager.get()
+            if manager is not None and any(
+                peer.archive.conflicts(parent)
+                or (not parent.caller_owned and peer.archive.shares_workspace(parent))
+                for parent in manager._archives()
+            ):
+                raise UserError("Cannot replace a parent sandbox checkpoint.")
+            await peer.promote(bindings)
+            confirm(peer, named=True)
 
         # Retire idle and active receipts together. Only a shared workspace can
         # still need its original owner after an independent save took the name.
@@ -1018,20 +1248,18 @@ class _SiblingArchives:
                 continue
             # A joiner can update a standby fork before its end hook fails.
             # Keep the new winner for promotion when the response is retried.
-            if failed() and key in claimed and peer.staged is None:
-                peer.receipt["purpose"] = "fallback"
+            if failed() and key in claimed and peer.staged is None and not superseded:
                 continue
-            # Paused sessions already carry their own snapshot. After publication
-            # is superseded only a fresh joiner needs the original producer.
-            if not has_reader(peer.archive, waiting if superseded else reserved) or (
-                superseded and peer.archive.shared_root is None
+            if superseded:
+                supersede(peer)
+            elif peer.fork not in paused and not has_reader(peer.archive, reserved):
+                retire(peer)
+            if (
+                peer.receipt.get("storage") == "retired"
+                and peer.fork not in paused
+                and not failed()
             ):
-                peer.receipt.clear()
-            elif peer.receipt["purpose"] in ("fallback", "standby"):
-                if superseded:
-                    peer.receipt["purpose"] = "superseded"
-                else:
-                    peer.receipt["purpose"] = "fallback" if key in claimed else "standby"
+                peer.queue_retirement()
 
     def close(self) -> None:
         self.closed = True
@@ -1045,12 +1273,13 @@ class _SiblingArchives:
         self,
         call: int,
         agent: Agent[Any],
-        config: SandboxRunConfig | None,
+        run_config: RunConfig | None,
         *,
         nested_result: object | None,
         may_pause: bool,
         receipt: dict[str, str],
     ) -> None:
+        config = run_config.sandbox if run_config is not None else None
         if (
             not isinstance(agent, SandboxAgent)
             or config is None
@@ -1060,39 +1289,29 @@ class _SiblingArchives:
             if receipt:
                 raise UserError("Restore the original sandbox configuration for this checkpoint.")
             return
+        # The parent settles the producer's archive after the child trace has ended.
+        if run_config is not None and run_config.tracing_disabled:
+            self.tracing_disabled.add(call)
         client = config.client
-        if nested_result is not None:
-            # A paused named workspace may have no fork. Reserve its effective root
-            # before a fresh sibling can start, even if its owner remains paused.
-            state = _existing_child_state(nested_result)
-            if (
-                state is not None
-                and state._sandbox
-                and client is not None
-                and client.backend_id == "unix_local"
-            ):
-                entries = state._sandbox.get("sessions_by_agent")
-                sessions = (
-                    entries.values()
-                    if isinstance(entries, dict)
-                    else (state._sandbox.get("session_state"),)
-                )
-                for entry in sessions:
-                    payload = SandboxRuntimeSessionManager._session_payload_from_entry(entry)
-                    if payload is None or (root := _shared_root(payload)) is None:
-                        continue
-                    # The issued destination already reserves its root. A nested
-                    # session ID must not replace that binding.
-                    if root == receipt.get("root"):
-                        continue
-                    raw = payload.get("snapshot")
-                    if isinstance(raw, dict) and raw.get("type") in ("local", "remote"):
-                        saved = _WorkspaceArchive.capture(
-                            SnapshotBase.parse(raw), client._dependencies, root
-                        )
-                        self.coordinate(saved, _SharedWorkspace())
-                        self.receipts[call] = receipt
-                        self.seeds[call] = replace(saved, shared_root=None)
+        if nested_result is not None and client is not None and client.backend_id == "unix_local":
+            # Reserve paused roots before starting any new siblings.
+            for payload in self._child_sessions(nested_result):
+                if (root := _shared_root(payload)) is None:
+                    continue
+                # The issued destination already reserves its root. A nested
+                # session ID must not replace that binding.
+                if root == receipt.get("root"):
+                    continue
+                raw = payload.get("snapshot")
+                if isinstance(raw, dict) and raw.get("type") in ("local", "remote"):
+                    saved = _WorkspaceArchive.capture(
+                        SnapshotBase.parse(raw), client._dependencies, root
+                    )
+                    if call in self.tracing_disabled:
+                        self.untraced_forks.add(saved.snapshot.id)
+                    self.coordinate(saved, _SharedWorkspace())
+                    self.receipts[call] = receipt
+                    self.seeds[call] = replace(saved, shared_root=None)
         # The configured seed still identifies the name reserved by a paused call.
         if not isinstance(config.snapshot, (LocalSnapshot, RemoteSnapshot)):
             if receipt:
@@ -1124,6 +1343,8 @@ class _SiblingArchives:
             archive = replace(self.seeds[call], shared_root=receipt["root"] or None)
             if receipt.get("purpose") not in ("fallback", "standby", "shared", "superseded"):
                 raise UserError("Invalid sandbox checkpoint purpose.")
+            storage = receipt.get("storage")
+            bindings = client._dependencies or Dependencies()
             peer = _SiblingWorkspace(
                 archive,
                 {},
@@ -1131,10 +1352,17 @@ class _SiblingArchives:
                 proof=proof,
                 receipt=receipt,
                 fallback=receipt["purpose"] != "shared",
+                temporary_bindings=bindings if storage in ("temporary", "retired") else None,
+                tracing_disabled=(
+                    call in self.tracing_disabled or receipt.get("suppress_cleanup_trace") == "true"
+                ),
             )
             peer.fork = peer.destination()
+            if storage == "retired":
+                self.retired.append(peer)
+                return
             if receipt["purpose"] in ("fallback", "standby"):
-                self.fallbacks[peer.fork] = (peer, client._dependencies or Dependencies())
+                self.fallbacks[peer.fork] = (peer, bindings)
             if archive.shared_root is not None:
                 fork = archive.snapshot.model_copy(update={"id": peer.fork})
                 self.coordinate(replace(archive, snapshot=fork), _SharedWorkspace())
@@ -1168,6 +1396,8 @@ class _SiblingArchives:
         archive = self.pending.pop(call)
         peer = self.workspace(archive)
         if peer is not None:
+            if call in self.tracing_disabled:
+                peer.suppress_cleanup_trace()
             if resources._started:
                 # Earlier independent readers reserved this participant's seed at startup.
                 peer.readers = self.pending.copy()
@@ -1177,6 +1407,7 @@ class _SiblingArchives:
             replace(archive, session=resources.session),
             self.pending.copy(),
             receipt=self.receipts[call],
+            tracing_disabled=call in self.tracing_disabled,
             gated=self.gated,
             batch=self,
         )
