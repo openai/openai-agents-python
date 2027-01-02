@@ -911,7 +911,9 @@ class _SiblingArchives:
         self.workspaces.append((archive, default))
         return default
 
-    async def settle(self, interrupted: Iterable[int]) -> None:
+    async def settle(
+        self, interrupted: Iterable[int], *, retained: Iterable[int], failed: Callable[[], bool]
+    ) -> None:
         waiting = [archive for call, archive in self.pending.items() if call in self.gated]
         reserved = [*waiting, *(self.seeds[call] for call in interrupted)]
 
@@ -930,19 +932,31 @@ class _SiblingArchives:
         # Both staged captures and private forks compete for the same name. A join or
         # resume can write a fork again, so use stop order, never tool registration order.
         saved: list[_WorkspaceArchive] = []
+        superseded_captures: set[int] = set()
         candidates: dict[int, tuple[_SiblingWorkspace, Dependencies]] = {}
         for write in reversed(self.writes):
             if isinstance(write, _SiblingWorkspace):
                 # Only a successful replacement discards the preceding capture.
-                if write.staged is not None:
-                    candidates.setdefault(id(write), (write, write.staged[2]))
+                if write.staged is not None and id(write) not in candidates:
+                    # A capture competes only with direct saves that completed after it.
+                    if occupied(write.archive, saved):
+                        superseded_captures.add(id(write))
+                    candidates[id(write)] = (write, write.staged[2])
             else:
                 saved.append(write)
                 if owner := self.fallbacks.get(write.snapshot.id):
                     candidates.setdefault(id(owner[0]), owner)
+
+        def is_superseded(peer: _SiblingWorkspace) -> bool:
+            if peer.staged is not None:
+                return id(peer) in superseded_captures
+            # Any direct save takes precedence over promotion of a deferred fork.
+            return occupied(peer.archive, saved)
+
         # Only the previous winner competes without a new save. Other forks stay
         # available for their own readers until an independent save owns the name.
         peers = {id(peer): peer for peer in self.shared}
+        written = set(candidates)
         for peer, bindings in self.fallbacks.values():
             peers[id(peer)] = peer
             if peer.receipt and peer.receipt["purpose"] == "fallback":
@@ -951,9 +965,20 @@ class _SiblingArchives:
         claimed: dict[int, _WorkspaceArchive] = {}
         for key, (peer, bindings) in candidates.items():
             peers[key] = peer
-            superseded = occupied(peer.archive, saved)
+            superseded = is_superseded(peer)
             latest = not superseded and not occupied(peer.archive, claimed.values())
             pending = has_reader(peer.archive, reserved)
+            # A retained output will be skipped on retry. Keep its completed save
+            # on a private fork until the remaining readers have used the seed.
+            if failed() and (
+                key not in written
+                or (
+                    peer.staged is not None
+                    and pending
+                    and not any(self.receipts.get(call) is peer.receipt for call in retained)
+                )
+            ):
+                continue
             if peer.staged is not None:
                 if not latest and not (pending and peer.may_share_after_pause()):
                     continue
@@ -969,7 +994,7 @@ class _SiblingArchives:
                         logger, "Failed to save completed sandbox workspace", error
                     )
                     continue
-            elif latest and not pending:
+            elif latest and not pending and not failed():
                 manager = _active_manager.get()
                 if manager is not None and any(
                     peer.archive.conflicts(parent)
@@ -987,7 +1012,15 @@ class _SiblingArchives:
         for key, peer in peers.items():
             if not peer.receipt:
                 continue
-            superseded = occupied(peer.archive, saved) or peer.receipt["purpose"] == "superseded"
+            superseded = is_superseded(peer) or peer.receipt["purpose"] == "superseded"
+            # On retry only a successful replacement may displace a prior fallback.
+            if failed() and not superseded and not occupied(peer.archive, claimed.values()):
+                continue
+            # A joiner can update a standby fork before its end hook fails.
+            # Keep the new winner for promotion when the response is retried.
+            if failed() and key in claimed and peer.staged is None:
+                peer.receipt["purpose"] = "fallback"
+                continue
             # Paused sessions already carry their own snapshot. After publication
             # is superseded only a fresh joiner needs the original producer.
             if not has_reader(peer.archive, waiting if superseded else reserved) or (

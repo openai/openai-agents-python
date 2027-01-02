@@ -144,6 +144,7 @@ from .items import (
 from .run_cancellation import (
     _await_task_result,
     _create_callback_task,
+    _drain_cancelled_tasks,
     _in_run_scope,
     _issued_approval,
     _raise_if_stopped,
@@ -1703,11 +1704,12 @@ class _FunctionToolBatchExecutor:
         bindings: AgentBindings[Any],
         tool_runs: list[ToolRunFunction],
         deferred_agent_tools: Sequence[ToolRunFunction] = (),
+        retryable: bool = False,
         hooks: RunHooks[Any],
         context_wrapper: RunContextWrapper[Any],
         config: RunConfig,
         isolate_parallel_failures: bool | None,
-        sibling_category_failure: asyncio.Event | None,
+        sibling_category_failure: Callable[[], type[BaseException] | None] | None,
         on_tool_error_selected: Callable[[], None] | None,
         tool_output_committer: Callable[[RunItem], None] | None,
         tool_input_guardrail_results: list[ToolInputGuardrailResult] | None,
@@ -1737,6 +1739,7 @@ class _FunctionToolBatchExecutor:
 
         self.sibling_archives = _SiblingArchives()
         self.deferred_agent_tools = deferred_agent_tools
+        self.retryable = retryable
         self.task_states: dict[asyncio.Task[Any], _FunctionToolTaskState] = {}
         self.teardown_cancelled_tasks: set[asyncio.Task[Any]] = set()
         self.results_by_tool_run: dict[int, Any] = {}
@@ -1759,18 +1762,94 @@ class _FunctionToolBatchExecutor:
         with cancel_tools_on_input_guardrail_rejection(self._cancel_tools_for_input_rejection):
             try:
                 result = await self._execute()
-                # Inline approval decisions are final only after the batch settles.
-                await self.sibling_archives.settle(
-                    id(run)
-                    for run in (*self.tool_runs, *self.deferred_agent_tools)
-                    if id(run) in self.sibling_archives.seeds
-                    and has_pending_agent_tool_run(
-                        peek_agent_tool_run_result(run.tool_call, scope_id=self.tool_state_scope_id)
-                    )
-                )
+            except (Exception, asyncio.CancelledError) as error:
+                # Settle outside the drain handlers. A second category error can
+                # interrupt publication but must never restart a consumed stream.
+                failure_type: type[BaseException] = type(error)
+                if isinstance(error, asyncio.CancelledError) and self.sibling_category_failure:
+                    failure_type = self.sibling_category_failure() or failure_type
+                await self._settle_after_tool_failure(failure_type)
+                raise
+            else:
+                await self._settle_sibling_archives()
                 return result
             finally:
                 self.sibling_archives.close()
+
+    async def _settle_sibling_archives(self, *, failed: bool = False) -> None:
+        # A bounded failure drain can leave a sibling still reading its seed.
+        active = (
+            {id(state.tool_run) for task, state in self.task_states.items() if not task.done()}
+            if failed
+            else set()
+        )
+        # Inline approval decisions are final only after the batch settles.
+        interrupted = (
+            id(run)
+            for run in (*self.tool_runs, *self.deferred_agent_tools)
+            if id(run) in self.sibling_archives.seeds
+            and (
+                id(run) in active
+                or has_pending_agent_tool_run(
+                    peek_agent_tool_run_result(run.tool_call, scope_id=self.tool_state_scope_id)
+                )
+            )
+        )
+        retained = self.output_items_by_tool_run.keys() if self.retryable else ()
+        category_failure = self.sibling_category_failure
+        if category_failure is None or not self.sibling_archives.writes:
+            await self.sibling_archives.settle(
+                interrupted, retained=retained, failed=lambda: failed
+            )
+            return
+
+        # A parallel category can fail after the last function returns. Keep the
+        # original publication alive until it releases the partially read streams.
+        async def publish() -> None:
+            _raise_if_stopped(settling_tool=True)
+            await self.sibling_archives.settle(
+                interrupted,
+                retained=retained,
+                failed=lambda: failed or category_failure() is not None,
+            )
+
+        publication = _create_callback_task(publish())
+        try:
+            await _await_task_result(publication)
+        except asyncio.CancelledError:
+            if not self._can_finish_saves(category_failure()):
+                _stop_task(publication)
+            await _drain_cancelled_tasks(publication, preserve_error=True)
+            raise
+
+    @staticmethod
+    def _can_finish_saves(failure_type: type[BaseException] | None) -> bool:
+        return (
+            failure_type is not None
+            and issubclass(failure_type, Exception)
+            and not issubclass(failure_type, InputGuardrailTripwireTriggered)
+            and not _result_discarded()
+        )
+
+    async def _settle_after_tool_failure(self, failure_type: type[BaseException]) -> None:
+        if not self.sibling_archives.writes or not self._can_finish_saves(failure_type):
+            return
+        if self.retryable:
+            # A retained response can retry an unstarted reader even after approval.
+            self.sibling_archives.gated.update(
+                self.sibling_archives.pending.keys()
+                - self.results_by_tool_run.keys()
+                - self.output_items_by_tool_run.keys()
+            )
+        else:
+            # An unevaluated policy on a fresh call does not issue an approval.
+            self.sibling_archives.gated.intersection_update(
+                self.results_by_tool_run.keys() | {id(run) for run in self.deferred_agent_tools}
+            )
+        try:
+            await self._settle_sibling_archives(failed=True)
+        except Exception as error:
+            log_tool_action_error("Failed to settle sandbox saves after tool failure", error)
 
     def _cancel_tools_for_input_rejection(self) -> None:
         self._stop_pending_tools(sibling_failure=False)
@@ -1857,7 +1936,7 @@ class _FunctionToolBatchExecutor:
             if isinstance(exc, asyncio.CancelledError) and self.propagating_failure is exc:
                 _mark_tool_local_cancellation(exc)
                 raise
-            if self.sibling_category_failure is not None and self.sibling_category_failure.is_set():
+            if self.sibling_category_failure and self.sibling_category_failure() is not None:
                 await self._drain_pending_tasks_for_sibling_category_failure()
             else:
                 self._cancel_pending_tasks_for_parent_cancellation()
@@ -2641,11 +2720,12 @@ async def execute_function_tool_calls(
     bindings: AgentBindings[Any],
     tool_runs: list[ToolRunFunction],
     deferred_agent_tools: Sequence[ToolRunFunction] = (),
+    retryable: bool = False,
     hooks: RunHooks[Any],
     context_wrapper: RunContextWrapper[Any],
     config: RunConfig,
     isolate_parallel_failures: bool | None = None,
-    sibling_category_failure: asyncio.Event | None = None,
+    sibling_category_failure: Callable[[], type[BaseException] | None] | None = None,
     on_tool_error_selected: Callable[[], None] | None = None,
     tool_output_committer: Callable[[RunItem], None] | None = None,
     tool_input_guardrail_results: list[ToolInputGuardrailResult] | None = None,
@@ -2656,6 +2736,7 @@ async def execute_function_tool_calls(
     """Execute function tool calls with approvals, guardrails, and hooks."""
     return await _FunctionToolBatchExecutor(
         deferred_agent_tools=deferred_agent_tools,
+        retryable=retryable,
         bindings=bindings,
         tool_runs=tool_runs,
         hooks=hooks,

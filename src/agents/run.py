@@ -2151,6 +2151,8 @@ class AgentRunner:
                                         error_handlers=error_handlers,
                                         agent_span=current_span,
                                         on_response_accepted=_commit_server_response,
+                                        retry_deferred_input=resuming_continuation
+                                        and bool(pending_input_admission_items),
                                         remote_consumer=input_queue
                                         if isinstance(input_queue, RemoteConsumer)
                                         else None,
@@ -2279,6 +2281,8 @@ class AgentRunner:
                                 error_handlers=error_handlers,
                                 agent_span=current_span,
                                 on_response_accepted=_commit_server_response,
+                                retry_deferred_input=resuming_continuation
+                                and bool(pending_input_admission_items),
                                 remote_consumer=input_queue
                                 if isinstance(input_queue, RemoteConsumer)
                                 else None,

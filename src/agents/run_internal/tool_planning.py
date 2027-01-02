@@ -1017,6 +1017,7 @@ async def _select_function_tool_runs_for_resume(
 async def _execute_tool_plan(
     *,
     plan: ToolExecutionPlan,
+    retryable: bool = False,
     bindings: AgentBindings[Any],
     hooks,
     context_wrapper: RunContextWrapper[Any],
@@ -1049,7 +1050,7 @@ async def _execute_tool_plan(
         )
     )
     if parallel:
-        sibling_category_failure = asyncio.Event()
+        sibling_failure_type: type[BaseException] | None = None
         native_category_failure = asyncio.Event()
         native_tasks: set[asyncio.Task[Any]] = set()
         cancelled_native_tasks: set[asyncio.Task[Any]] = set()
@@ -1096,7 +1097,8 @@ async def _execute_tool_plan(
                 native_tasks.discard(task)
 
         def on_category_failure(error: BaseException) -> None:
-            sibling_category_failure.set()
+            nonlocal sibling_failure_type
+            sibling_failure_type = type(error)
             native_category_failure.set()
             if on_tool_error_selected is not None:
                 on_tool_error_selected()
@@ -1115,12 +1117,13 @@ async def _execute_tool_plan(
                 bindings=bindings,
                 tool_runs=plan.function_runs,
                 deferred_agent_tools=plan.deferred_agent_tools,
+                retryable=retryable,
                 hooks=hooks,
                 context_wrapper=context_wrapper,
                 config=run_config,
                 isolate_parallel_failures=isolate_function_tool_failures,
                 on_tool_error_selected=on_function_error_selected,
-                sibling_category_failure=sibling_category_failure,
+                sibling_category_failure=lambda: sibling_failure_type,
                 tool_output_committer=tool_output_committer,
                 tool_input_guardrail_results=tool_input_guardrail_results,
                 tool_output_guardrail_results=tool_output_guardrail_results,
@@ -1199,6 +1202,7 @@ async def _execute_tool_plan(
             bindings=bindings,
             tool_runs=plan.function_runs,
             deferred_agent_tools=plan.deferred_agent_tools,
+            retryable=retryable,
             hooks=hooks,
             context_wrapper=context_wrapper,
             config=run_config,

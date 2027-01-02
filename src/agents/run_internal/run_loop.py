@@ -2577,6 +2577,8 @@ async def start_streaming(
                         error_handlers=error_handlers,
                         agent_span=current_span,
                         on_response_accepted=_commit_server_response,
+                        retry_deferred_input=resuming_continuation
+                        and bool(pending_input_admission_items),
                         remote_consumer=input_queue
                         if isinstance(input_queue, RemoteConsumer)
                         else None,
@@ -3492,6 +3494,7 @@ async def run_single_turn_streamed(
     steer: asyncio.Future[None] | None = None,
     remote_consumer: RemoteConsumer | None = None,
     prepared_turn: _PreparedTurn | None = None,
+    retry_deferred_input: bool = False,
 ) -> SingleStepResult | None:
     """Run a streamed turn, or stop before dispatch if cancelled during admission."""
     public_agent = bindings.public_agent
@@ -4049,7 +4052,9 @@ async def run_single_turn_streamed(
             after_invocation_validation=after_invocation_validation,
             on_uncommitted_tool_error=(
                 on_response_accepted
-                if server_conversation_tracker is not None and not response_accepted
+                if server_conversation_tracker is not None
+                and not response_accepted
+                and retry_deferred_input
                 else None
             ),
             before_side_effects=check_input_guardrails_before_side_effects,
@@ -4113,6 +4118,7 @@ async def run_single_turn(
     steer: asyncio.Future[None] | None = None,
     remote_consumer: RemoteConsumer | None = None,
     prepared_turn: _PreparedTurn | None = None,
+    retry_deferred_input: bool = False,
 ) -> SingleStepResult | _ModelSteered:
     """Run a single non-streaming turn of the agent loop."""
     public_agent = bindings.public_agent
@@ -4224,7 +4230,9 @@ async def run_single_turn(
         after_invocation_validation=after_invocation_validation,
         on_uncommitted_tool_error=(
             on_response_accepted
-            if server_conversation_tracker is not None and not response_accepted
+            if server_conversation_tracker is not None
+            and not response_accepted
+            and retry_deferred_input
             else None
         ),
         run_state=run_state,

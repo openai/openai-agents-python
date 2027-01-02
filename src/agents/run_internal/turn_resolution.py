@@ -1348,6 +1348,9 @@ async def execute_tools_and_side_effects(
             local_shell_results,
         ) = await _execute_tool_plan(
             plan=plan,
+            # A fully deferred server response is retained only after a tool error.
+            retryable=_accepted_response_checkpoint() is not None
+            or on_uncommitted_tool_error is not None,
             bindings=bindings,
             hooks=hooks,
             context_wrapper=context_wrapper,
@@ -2283,6 +2286,8 @@ async def resolve_interrupted_turn(
             tool_lookup_key=get_function_tool_lookup_key_for_tool(run.function_tool),
         )
         if binding_status is not None:
+            if binding_status[1] and run._sibling_fork:
+                deferred_agent_tools.append(run)
             return binding_status[1]
 
         return False
@@ -3510,6 +3515,7 @@ async def resolve_interrupted_turn(
             _local_shell_results,
         ) = await _execute_tool_plan(
             plan=plan,
+            retryable=run_state is not None,
             bindings=bindings,
             hooks=hooks,
             context_wrapper=context_wrapper,
