@@ -1690,6 +1690,91 @@ async def test_resumed_session_append_rejects_ambiguous_recovery(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["before", "after"], ids=["atomic-failure", "lost-ack"])
+@pytest.mark.parametrize("retry_streamed", [False, True], ids=["run", "streamed"])
+async def test_resumed_session_append_rejects_peer_save_during_recovery_read(
+    failure: str, retry_streamed: bool
+) -> None:
+    captured = asyncio.Event()
+    release = asyncio.Event()
+
+    class History(_FailingResumeSession):
+        # Hold only the recovery read so another Runner can publish after the snapshot.
+        hold_read = False
+
+        async def get_items(self, limit: int | None = None) -> list[TResponseInputItem]:
+            items = await super().get_items(limit)
+            if self.hold_read:
+                self.hold_read = False
+                captured.set()
+                await release.wait()
+            return items
+
+    history = History()
+    agent, model, _, state, effects = await _approved_session_state(False, history)
+    history.failure = failure
+    with pytest.raises(RuntimeError, match="session append failed"):
+        await _run_session_resume(agent, state, history, False)
+    pending = state.to_json()["pending_session_write"]
+    assert pending["before"] is not None
+
+    history.hold_read = True
+    recovery = asyncio.create_task(_run_session_resume(agent, state, history, retry_streamed))
+    try:
+        await asyncio.wait_for(captured.wait(), timeout=5)
+        peer = Agent(name="peer", model=ScriptedModel([[get_text_message("peer answer")]]))
+        await _run_session_resume(peer, "peer input", history, False)
+        stored = await history.get_items()
+        assert stored[-2].get("content") == "peer input"
+        assert "peer answer" in json.dumps(stored[-1])
+        release.set()
+        with pytest.raises(UserError, match="history changed"):
+            await asyncio.wait_for(recovery, timeout=5)
+    finally:
+        release.set()
+        await asyncio.gather(recovery, return_exceptions=True)
+
+    assert state.to_json()["pending_session_write"] == pending
+    with pytest.raises(UserError, match="history changed"):
+        await _run_session_resume(agent, state, history, retry_streamed)
+    assert state.to_json()["pending_session_write"] == pending
+    assert await history.get_items() == stored
+    assert effects == [7]
+    assert len(model.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_resumed_session_append_rejects_in_flight_peer_write() -> None:
+    agent, model, history, state, effects = await _approved_session_state(False)
+    history.failure = "before"
+    with pytest.raises(RuntimeError, match="session append failed"):
+        await _run_session_resume(agent, state, history, False)
+    pending = state.to_json()["pending_session_write"]
+    original = await history.get_items()
+
+    # The peer owns an append, but its revision has not advanced yet.
+    history.block_next_add = True
+    peer = Agent(name="peer", model=ScriptedModel([[get_text_message("peer answer")]]))
+    publisher = asyncio.create_task(_run_session_resume(peer, "peer input", history, False))
+    try:
+        await asyncio.wait_for(history.add_started.wait(), timeout=5)
+        with pytest.raises(UserError, match="history changed"):
+            await asyncio.wait_for(_run_session_resume(agent, state, history, False), timeout=5)
+        assert await history.get_items() == original
+    finally:
+        history.release_add.set()
+        await asyncio.wait_for(publisher, timeout=5)
+
+    stored = await history.get_items()
+    assert stored[:-2] == original
+    assert stored[-2].get("content") == "peer input"
+    assert "peer answer" in json.dumps(stored[-1])
+    assert state.to_json()["pending_session_write"] == pending
+    assert effects == [7]
+    assert len(model.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_resumed_session_append_survives_repeated_failure_and_late_input() -> None:
     agent, model, session, state, effects = await _approved_session_state(False)
     for _ in range(2):
