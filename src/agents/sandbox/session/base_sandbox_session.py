@@ -300,7 +300,11 @@ class BaseSandboxSession(abc.ABC):
     # Cleanup can call stop() after a failed start, even on a previously ready session.
     _workspace_incomplete: bool = False
     _started_from_snapshot: bool = False
-    _workspace_join: Literal["live", "initialized"] | None = None
+    _workspace_join: (
+        Literal["live", "initialized"]
+        | Callable[["BaseSandboxSession", Manifest], Awaitable[None]]
+        | None
+    ) = None
     _max_manifest_entry_concurrency: int | None = DEFAULT_MAX_MANIFEST_ENTRY_CONCURRENCY
     _max_local_dir_file_concurrency: int | None = DEFAULT_MAX_LOCAL_DIR_FILE_CONCURRENCY
     _archive_limits: SandboxArchiveLimits | None = None
@@ -423,6 +427,13 @@ class BaseSandboxSession(abc.ABC):
                 # Fresh workspaces and drifted preserved workspaces both need the durable snapshot
                 # restored before ephemeral state is rebuilt.
                 await self._restore_snapshot_and_reapply_ephemeral_on_resume()
+        elif callable(self._workspace_join):
+            # Admit persistent handoff inputs before reapplying ephemeral entries.
+            manifest = await self._manifest_for_application()
+            await self._workspace_join(self, manifest)
+            await manifest_ops.apply_manifest(
+                self, manifest=manifest, only_ephemeral=True, provision_accounts=False
+            )
         elif (
             self._workspace_join == "initialized" or self._can_reuse_preserved_workspace_on_resume()
         ):

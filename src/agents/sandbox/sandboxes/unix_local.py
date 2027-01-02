@@ -36,7 +36,7 @@ from pydantic import PrivateAttr
 
 from ...logger import log_tool_action_warning
 from .._mount_security import redact_mount_error_data
-from ..entries import LocalDir, Mount
+from ..entries import File, LocalDir, Mount
 from ..entries.mounts.patterns import generated_mount_paths
 from ..errors import (
     ExecNonZeroError,
@@ -349,6 +349,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
 
     state: UnixLocalSandboxSessionState
     _running: bool
+    _handoff_inputs: set[Path] | None = None
     _pty_lock: asyncio.Lock
     _pty_processes: dict[int, _UnixPtyProcessEntry]
     _reserved_pty_process_ids: set[int]
@@ -396,6 +397,10 @@ class UnixLocalSandboxSession(BaseSandboxSession):
             raise WorkspaceStartError(path=workspace, cause=e) from e
 
     async def _after_start(self) -> None:
+        if self._handoff_inputs is not None and not self._started_from_snapshot:
+            # Record materialized names before a start-finish callback can remove them.
+            names = await run_blocking_workspace_io(os.listdir, self.state.manifest.root)
+            self._handoff_inputs.update(map(Path, names))
         self._files.discard_rollback()
         # Mark the session live only after restore/apply completes. A resumed UnixLocal session may
         # recreate an empty workspace after cleanup deleted the previous root, so reporting
@@ -1702,6 +1707,33 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         resolved = lexical.parent.resolve(strict=False) / lexical.name
         return self._files.authorize(resolved, for_write=for_write)
 
+    async def _install_handoff_file(self, dest: Path, entry: File) -> None:
+        """Publish a complete input without replacing a live file, even on a later retry."""
+        target = self.normalize_path(dest.parent, for_write=True) / dest.name
+        with self._files.parent(target, for_write=True) as (parent, name):
+            staging = f".handoff-{uuid.uuid4().hex}"
+            fd = os.open(staging, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
+            with os.fdopen(fd, "wb") as stream:
+                original = os.fstat(fd)
+                try:
+                    stream.write(entry.content)
+                    stream.flush()
+                    await entry._apply_metadata(self, target.with_name(staging))
+                    if not os.path.samestat(
+                        original, os.stat(staging, dir_fd=parent, follow_symlinks=False)
+                    ):
+                        raise WorkspaceStartError(path=dest)
+                    # A hard link claims the final name exclusively after metadata succeeds.
+                    os.link(
+                        staging, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False
+                    )
+                finally:
+                    with suppress(FileNotFoundError):
+                        if os.path.samestat(
+                            original, os.stat(staging, dir_fd=parent, follow_symlinks=False)
+                        ):
+                            os.unlink(staging, dir_fd=parent)
+
     async def _write_new_file(
         self,
         path: Path,
@@ -1851,6 +1883,9 @@ class UnixLocalSandboxSession(BaseSandboxSession):
     async def running(self) -> bool:
         return self._running
 
+    def _workspace_archive_exclusions(self) -> set[Path]:
+        return self._persist_workspace_skip_relpaths() | self._mount_relpaths_within_workspace()
+
     async def persist_workspace(self) -> io.IOBase:
         root = Path(self.state.manifest.root)
         if not await asyncio.to_thread(root.exists):
@@ -1858,8 +1893,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
                 path=root, context={"reason": "workspace_root_not_found"}
             )
 
-        skip = self._persist_workspace_skip_relpaths()
-        skip.update(self._mount_relpaths_within_workspace())
+        skip = self._workspace_archive_exclusions()
         buf = io.BytesIO()
 
         def _archive_workspace() -> None:
